@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# User data, SQLite and caches
+userdata/
+cache/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+config.json
+portable.flag
+*.log
+
+# Build artifacts (PyInstaller / Inno Setup)
+build/
+dist/
+releases/
+*.spec.bak
+installer/Output/
+
+# External binaries
+bin/*.dll
+bin/*.exe
+resources/bin/*.dll
+resources/bin/*.exe
+libmpv-2.dll
+mpv-2.dll
+ffmpeg.exe
+
+# Temporary browser login profiles and caches
+vkm_vk_profile_*/
+vkm_cookie_*/
+vkmusic_*/
+vk_auth_*/
+*.tmp

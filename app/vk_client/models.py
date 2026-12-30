@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Literal
+
+
+@dataclass(slots=True, frozen=True)
+class AuthSession:
+    user_id: int
+    access_token: str = field(repr=False, compare=False)
+    expires_at: datetime | None = None
+    scopes: tuple[str, ...] = ()
+    # True when the session was imported from the browser's vk.ru / vk.com cookies.
+    web_session: bool = False
+    user_agent: str | None = None
+    api_domain: str | None = None
+
+    @property
+    def is_expired(self) -> bool:
+        if self.expires_at is None:
+            return False
+        return datetime.now(timezone.utc) >= self.expires_at
+
+
+@dataclass(slots=True, frozen=True)
+class UserProfile:
+    user_id: int
+    first_name: str = ""
+    last_name: str = ""
+    domain: str | None = None
+    photo_url: str | None = None
+    screen_name: str | None = None
+    avatar_path: str | None = None
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.first_name} {self.last_name}".strip() or f"id{self.user_id}"
+
+
+@dataclass(slots=True)
+class Track:
+    owner_id: int
+    audio_id: int
+    title: str
+    artist: str
+    duration_sec: int = 0
+    url: str | None = None
+    access_key: str | None = None
+    lyrics_id: int | None = None
+    has_lyrics: bool = False
+    cover_url: str | None = None
+    album_id: int | None = None
+    genre_id: int | None = None
+    date_added: int | None = None
+    is_available: bool = True
+    source: Literal["library", "playlist", "search", "mix", "recommendation", "local"] = "library"
+
+    @property
+    def id(self) -> str:
+        return f"{self.owner_id}_{self.audio_id}"
+
+    @property
+    def is_streamable(self) -> bool:
+        return self.is_available and bool(self.url)
+
+
+@dataclass(slots=True)
+class Playlist:
+    owner_id: int
+    playlist_id: int
+    title: str
+    description: str = ""
+    cover_url: str | None = None
+    track_count: int = 0
+    access_key: str | None = None
+    kind: Literal["owned", "album", "mix", "system"] = "owned"
+    author: str = ""
+    genre: str = ""
+    year: int | None = None
+    plays: int = 0
+    updated_at: int | None = None
+    # Library / ownership metadata (VK "Мои плейлисты" + catalog playlists).
+    is_following: bool = False
+    in_library: bool | None = None
+    owner_name: str = ""
+    owner_photo: str | None = None
+    original_owner_id: int | None = None
+    original_playlist_id: int | None = None
+    original_access_key: str | None = None
+    followed_playlist_id: int | None = None
+
+    @property
+    def id(self) -> str:
+        return f"{self.owner_id}_{self.playlist_id}"
+
+
+@dataclass(slots=True, frozen=True)
+class Lyrics:
+    track_id: str
+    text: str = ""
+    timestamps: tuple[tuple[int, str], ...] = ()
+    language: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class CaptchaChallenge:
+    sid: str
+    img_url: str
+    redirect_url: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class CaptchaSolution:
+    sid: str
+    key: str
+
+
+@dataclass(slots=True)
+class StreamMixResult:
+    """One portion of the VK Mix stream returned by a native VK method."""
+
+    tracks: list[Track] = field(default_factory=list)
+    next_from: str | None = None
+    method: str = ""
+    options: dict[str, list[str]] = field(default_factory=dict)

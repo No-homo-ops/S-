@@ -1,0 +1,1044 @@
+/* VK Music Player — QSS template for app/ui/ui_themes.py.
+   Dollar-prefixed color tokens are substituted by ui_themes.theme_qss(theme_id); object names stay unchanged. */
+
+QWidget {
+    background: $bg;
+    color: $text;
+    font-family: "Segoe UI";
+    font-size: 13px;
+    outline: 0;
+}
+
+QMainWindow,
+QScrollArea#ContentScroll,
+QWidget#ContentColumn,
+QWidget#PlaylistGridContainer,
+QScrollArea#ContentScroll > QWidget > QWidget {
+    background: $bg;
+}
+
+QWidget#HomeShowcase,
+QWidget#HomeContainer,
+QWidget#LibraryPage,
+QWidget#SearchWrap,
+QWidget#SectionTabs,
+QWidget#TrackGridSection,
+QWidget#PlaylistCardOuter,
+QWidget#CoverHolder,
+QWidget#CarouselContent,
+QWidget#MixHero {
+    background: transparent;
+    border: none;
+}
+
+/* Outer dock wrapper around the floating bottom player island (#BottomPlayerIsland).
+   It is layout-only: no fill, no border, no radius. The window background
+   (GIF/video + shared dim overlay) must show through the margins on the left,
+   right and bottom and through the gap above the rounded island card. */
+#BottomPlayerWrap {
+    background: transparent;
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    margin: 0px;
+    padding: 0px;
+}
+
+/* The island card itself stays solid/opaque (alpha 255) above page content. */
+#BottomPlayerIsland, #BottomPlayerBar {
+    background: $surface;
+    background-color: $surface;
+}
+
+QFrame#ContentCard,
+QFrame#PlaylistCard {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 12px;
+}
+
+QFrame#PlaylistCard[hover="true"] {
+    background: $surface_hover;
+    border: 1px solid $border_soft;
+}
+
+/* Floating bottom player island: rounded capsule floating above the window
+   background ($bg shows through the wrapper's outer margins). */
+QFrame#BottomPlayerIsland,
+QFrame#BottomPlayerBar,
+QFrame#PlayerBar {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 18px;
+    padding: 0 16px;
+    margin: 0px;
+}
+QFrame#BottomPlayerIsland QLabel,
+QFrame#BottomPlayerBar QLabel,
+QFrame#PlayerBar QLabel { background: transparent; }
+QWidget#PlayerBarHost { background: transparent; border: none; }
+
+/* Drawers anchored between top tabs/search and bottom player bar. */
+QFrame#QueueDrawer, QFrame#LyricsDrawer {
+    background: $surface;
+    border: none;
+    border-left: 1px solid $border;
+    border-radius: 0px;
+    margin: 0px;
+}
+QFrame#QueueDrawer QLabel, QFrame#LyricsDrawer QLabel { background: transparent; }
+QTextEdit#LyricsView {
+    background: transparent;
+    border: none;
+    color: $text;
+    font-size: 14px;
+}
+
+QWidget#MainBody, QWidget#MainContentArea { background: $bg; border: none; }
+
+/* Settings tab cards */
+QWidget#SettingsView, QWidget#SettingsContent { background: $bg; border: none; }
+QWidget#SettingsSubBox { background: transparent; border: none; }
+QFrame#SettingsCard {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 12px;
+}
+QFrame#SettingsCard QLabel { background: transparent; }
+QFrame#SettingsCard QFrame#CardDivider { background: $border; border: none; }
+
+QLabel#SettingsCardTitle {
+    color: $text;
+    font-size: 15px;
+    font-weight: 600;
+}
+QLabel#SettingsPrimaryText {
+    color: $text;
+    font-size: 14px;
+    font-weight: 600;
+}
+QLabel#SettingsValueText {
+    color: $text;
+    font-size: 12px;
+}
+QLabel#AccountBadge {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 10px;
+}
+QLabel#AccountBadge[state="connected"] {
+    color: $check_accent;
+    background: #1F332A;
+}
+QLabel#AccountBadge[state="offline"] {
+    color: $muted_alt;
+    background: $surface_hover;
+}
+QLabel#SettingsStatus {
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    color: $hero_subtitle;
+    background: $field_bg;
+    border: 1px solid $border;
+}
+QLabel#SettingsStatus[kind="info"] {
+    color: $hero_subtitle;
+    background: #1B2432;
+    border: 1px solid #2E4466;
+}
+QLabel#SettingsStatus[kind="ok"] {
+    color: #8EE6B8;
+    background: #1A2C23;
+    border: 1px solid #2F6B4E;
+}
+QLabel#SettingsStatus[kind="warn"] {
+    color: #F5CC77;
+    background: #2E2719;
+    border: 1px solid #6B5327;
+}
+QLabel#SettingsStatus[kind="error"] {
+    color: #FF9E9E;
+    background: #2E1D1F;
+    border: 1px solid #6B3538;
+}
+QLabel#CaptchaImage { background: $field_bg; color: $muted_alt; border: 1px solid $border; border-radius: 8px; }
+QLabel#AccountAvatar { border-radius: 28px; }
+
+QPushButton#AuthPrimaryButton {
+    background: $accent;
+    color: $white;
+    border: none;
+    border-radius: 10px;
+    padding: 0 18px;
+    font-size: 13px;
+    font-weight: 600;
+    min-height: 38px;
+    max-height: 38px;
+}
+QPushButton#AuthPrimaryButton:hover { background: $accent_hover; border: none; color: $white; }
+QPushButton#AuthPrimaryButton:pressed { background: $accent_press; border: none; color: $white; }
+QPushButton#AuthPrimaryButton:disabled { color: #9AA0A6; background: $surface_hover; }
+
+QPushButton#SettingsDangerButton {
+    background: #2C2224;
+    color: #F08A8A;
+    border: 1px solid #5A3236;
+}
+QPushButton#SettingsDangerButton:hover {
+    background: #3A272A;
+    color: #FF9E9E;
+    border-color: #B94A48;
+}
+QPushButton#SettingsDangerButton:pressed { background: #462C30; }
+QPushButton#SettingsDangerButton[confirm="true"] {
+    background: #3B1E26;
+    color: #FFFFFF;
+    border: 1px solid #E54865;
+    border-radius: 10px;
+}
+QPushButton#SettingsDangerButton[confirm="true"]:hover {
+    background: #4A2530;
+    color: #F2647E;
+    border: 1px solid #F2647E;
+}
+QPushButton#SettingsDangerButton[confirm="true"]:pressed {
+    background: #E54865;
+    color: #FFFFFF;
+    border: 1px solid #E54865;
+}
+
+QLineEdit {
+    background: $field_bg;
+    color: $text;
+    border: 1px solid $border_soft;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+    selection-background-color: $accent;
+}
+QLineEdit:focus { border: 1px solid $accent; }
+QLineEdit:read-only { color: $muted_alt; background: $field_bg; }
+
+QScrollArea#ContentScroll { border: none; background: $bg; }
+QScrollArea#ToolStrip, QScrollArea#ToolStrip > QWidget > QWidget { background: transparent; }
+QScrollArea#PlaylistScroll, QScrollArea#PlaylistScroll > QWidget > QWidget { background: transparent; }
+
+/* Typography */
+/* Now-playing labels mirror «Моя музыка» track rows:
+   painter there uses QFont("Segoe UI", 10) / QFont("Segoe UI", 9) regular. */
+QLabel#NowPlayingTitle {
+    color: $text;
+    font-family: "Segoe UI";
+    font-size: 10pt;
+    font-weight: 400;
+    padding: 2px 0;
+    background: transparent;
+}
+QLabel#NowPlayingArtist {
+    color: $muted;
+    font-family: "Segoe UI";
+    font-size: 9pt;
+    font-weight: 400;
+    padding: 2px 0;
+    background: transparent;
+}
+QLabel#Muted, QLabel#PlaylistSubtitle {
+    color: $muted;
+    font-size: 12px;
+    background: transparent;
+}
+QLabel#SectionHeading {
+    color: $text;
+    font-size: 16px;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#SectionSubheading {
+    color: $muted_alt;
+    font-size: 14px;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#StubNote {
+    color: $muted;
+    font-size: 13px;
+    background: transparent;
+    padding: 8px 0;
+}
+QLabel#MiniCover, QLabel#PlaylistCover {
+    background: transparent;
+    border: none;
+}
+QLabel#PlaylistTitle {
+    color: $text;
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#TimeLabel {
+    color: $muted;
+    font-size: 12px;
+    background: transparent;
+    min-width: 34px;
+}
+
+/* VK Mix hero: centered content over an island card whose violet/teal/blue
+   blurred spots are painted with QRadialGradient in MixHero.paintEvent(). */
+QLabel#MixTitle {
+    color: $text;
+    font-size: 21px;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#MixSubtitle {
+    color: $muted_alt;
+    font-size: 13px;
+    font-weight: 400;
+    background: transparent;
+}
+QLabel#MixFilterDot {
+    color: $accent;
+    font-size: 12px;
+    font-weight: 700;
+    background: transparent;
+}
+QPushButton#MixPlayCircle {
+    background: rgba(24, 24, 28, 190);
+    border: none;
+    border-radius: 24px;
+    padding: 0;
+}
+QPushButton#MixPlayCircle:hover { background: rgba(40, 40, 48, 225); }
+QPushButton#MixPlayCircle:pressed { background: rgba(18, 18, 22, 230); }
+QPushButton#MixConfigureButton {
+    background: rgba(255, 255, 255, 0.07);
+    color: $text;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 0 14px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#MixConfigureButton:hover {
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+}
+QPushButton#MixConfigureButton:pressed { background: rgba(255, 255, 255, 0.16); }
+
+/* VK Mix settings overlay dialog */
+QDialog#MixSettingsDialog { background: transparent; border: none; }
+QFrame#MixSettingsCard {
+    background: $mix_panel;
+    border: 1px solid $border;
+    border-radius: 18px;
+}
+QLabel#MixSettingsTitle {
+    color: $text;
+    font-size: 18px;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#MixSettingsSection {
+    color: $muted_alt;
+    font-size: 11px;
+    font-weight: 600;
+    background: transparent;
+}
+QWidget#MixSettingsSubBox,
+QWidget#MixChipContent,
+QScrollArea#MixChipScroll,
+QScrollArea#MixChipScroll > QWidget > QWidget {
+    background: transparent;
+    border: none;
+}
+QPushButton#MixChip {
+    background: $surface_hover;
+    color: $text;
+    border: 1px solid $border_hover;
+    border-radius: 10px;
+    padding: 0 14px;
+    font-size: 13px;
+    font-weight: 500;
+}
+QPushButton#MixChip:hover {
+    background: $surface_pressed;
+    color: $white;
+    border: 1px solid $border_hover;
+}
+QPushButton#MixChip:checked {
+    background: $accent_soft;
+    color: $text;
+    border: 1px solid $accent;
+}
+QPushButton#MixChip:checked:hover {
+    background: $accent_soft_hover;
+    border: 1px solid $accent_hover;
+}
+QPushButton#MixSettingsClose {
+    background: $surface_hover;
+    color: $text;
+    border: 1px solid $border_hover;
+    border-radius: 16px;
+    padding: 0;
+    font-size: 18px;
+    font-weight: 400;
+}
+QPushButton#MixSettingsClose:hover {
+    background: $border_hover;
+    color: $white;
+    border: 1px solid $border_hover;
+}
+QPushButton#MixSettingsClose:pressed { background: $surface_pressed; }
+QPushButton#MixResetButton {
+    background: transparent;
+    color: $muted_alt;
+    border: none;
+    border-radius: 10px;
+    padding: 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#MixResetButton:hover {
+    background: transparent;
+    color: $text;
+    border: none;
+}
+QPushButton#MixResetButton:pressed {
+    background: transparent;
+    color: $white;
+}
+QPushButton#MixApplyButton {
+    background: $mix_apply;
+    color: $bg;
+    border: none;
+    border-radius: 10px;
+    padding: 0 18px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#MixApplyButton:hover { background: $white; color: $bg; border: none; }
+QPushButton#MixApplyButton:pressed { background: $icon_idle; color: $bg; }
+QPushButton {
+    background: $surface_hover;
+    color: $text;
+    border: 1px solid $border;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+}
+QPushButton:hover { background: $accent_hover; border-color: $accent_hover; }
+QPushButton:pressed { background: $accent_press; border-color: $accent_press; }
+QPushButton:disabled { color: $muted; background: $surface; border-color: $border; }
+
+QPushButton#AccentButton {
+    background: $accent;
+    color: $white;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#AccentButton:hover { background: $accent_hover; }
+QPushButton#AccentButton:pressed { background: $accent_press; }
+QPushButton#AccentButton:disabled { color: #9AA0A6; background: $surface_hover; }
+
+QPushButton#TransportBtn {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}
+QPushButton#TransportBtn:hover { background: $surface_hover; }
+QPushButton#TransportBtn:pressed { background: $surface_pressed; }
+
+QPushButton#IconBtn {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}
+QPushButton#IconBtn:hover { background: $surface_hover; }
+QPushButton#IconBtn:pressed { background: $surface_pressed; }
+QPushButton#IconBtn:checked { background: $accent_soft; }
+QPushButton#IconBtn:checked:hover { background: $accent_soft_hover; }
+
+QAbstractButton#Primary {
+    background: transparent;
+    border: none;
+    min-width: 42px;
+    max-width: 42px;
+    min-height: 42px;
+    max-height: 42px;
+    padding: 0;
+}
+
+QPushButton#ToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 5px 10px;
+    color: $muted_alt;
+    font-size: 12px;
+}
+QPushButton#ToolButton:hover { background: $surface_hover; color: $text; border-color: $border; }
+QPushButton#ToolButton:checked { color: $accent; background: $accent_soft; }
+
+QPushButton#SearchClear {
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}
+QPushButton#SearchClear:hover { background: $surface_hover; }
+
+/* Section tabs: compact floating island (#TopNavIsland) with pill buttons.
+   The active tab is highlighted only by its soft background pill and text
+   colour (no sliding indicator / underline). */
+QFrame#TopNavIsland {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 16px;
+    padding: 4px 6px;
+    margin: 0px;
+}
+QPushButton#SectionTab {
+    background: transparent;
+    border: none;
+    border-radius: 12px;
+    padding: 6px 14px;
+    color: $muted_alt;
+    font-size: 14px;
+    font-weight: 600;
+}
+QPushButton#SectionTab:hover { color: $text; background: $surface_hover; }
+QPushButton#SectionTab:checked { color: $text; background: $accent_soft; }
+QPushButton#SectionTab:checked:hover { color: $text; background: $accent_soft; }
+
+QPushButton#PlaylistPlayOverlay {
+    background: $accent;
+    color: $white;
+    border: none;
+    border-radius: 18px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}
+QPushButton#PlaylistPlayOverlay:hover { background: $accent_hover; }
+QPushButton#PlaylistPlayOverlay:pressed { background: $accent_press; }
+
+QPushButton#CarouselArrow {
+    background: $surface;
+    border: 1px solid $border_soft;
+    border-radius: 18px;
+    min-width: 36px;
+    max-width: 36px;
+    min-height: 36px;
+    max-height: 36px;
+    padding: 0;
+}
+QPushButton#CarouselArrow:hover { background: $surface_hover; border-color: $accent; }
+QPushButton#CarouselArrow:pressed { background: $accent; border-color: $accent; }
+
+/* Search */
+QLineEdit#SearchEdit {
+    background: $surface_hover;
+    border: 1px solid $border;
+    border-radius: 8px;
+    color: $text;
+    padding: 8px 10px 8px 34px;
+    font-size: 13px;
+    selection-background-color: $accent;
+}
+QLineEdit#SearchEdit:focus { border: 1px solid $accent; }
+QLineEdit#SearchEdit::placeholder { color: $muted; }
+
+/* Sliders (custom Material 3 Expressive QPainter widgets + QSlider fallback) */
+QWidget#SeekSlider, QWidget#VolumeSlider,
+QSlider#SeekSlider, QSlider#VolumeSlider {
+    background: transparent;
+    border: none;
+}
+QSlider#SeekSlider::groove:horizontal,
+QSlider#VolumeSlider::groove:horizontal {
+    height: 4px;
+    background: $border_soft;
+    border-radius: 2px;
+    margin: 4px 0;
+}
+QSlider#SeekSlider::sub-page:horizontal,
+QSlider#VolumeSlider::sub-page:horizontal {
+    background: $accent;
+    border-radius: 2px;
+}
+QSlider#SeekSlider::add-page:horizontal,
+QSlider#VolumeSlider::add-page:horizontal {
+    background: $border_soft;
+    border-radius: 2px;
+}
+QSlider#SeekSlider::handle:horizontal,
+QSlider#VolumeSlider::handle:horizontal {
+    background: $text;
+    width: 10px;
+    height: 10px;
+    margin: -3px -4px;
+    border-radius: 5px;
+}
+QSlider#SeekSlider::handle:horizontal:hover,
+QSlider#VolumeSlider::handle:horizontal:hover { background: $accent_hover; }
+
+/* Lists */
+QListWidget {
+    background: $surface;
+    border: none;
+    padding: 0;
+    outline: 0;
+}
+QFrame#ContentCard QListWidget#TrackList {
+    background: $surface;
+    border: none;
+    border-radius: 8px;
+}
+QListWidget#QueueList { background: $surface; }
+QListWidget::item {
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+QListWidget::item:selected { background: $accent_soft; }
+QListWidget::item:hover { background: $surface_hover; }
+
+QStatusBar {
+    background: $bg;
+    color: $muted;
+    border: none;
+    font-size: 12px;
+}
+QStatusBar::item { border: none; }
+
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 4px 2px;
+}
+QScrollBar::handle:vertical { background: $border_soft; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: $scrollbar_hover; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 2px 4px;
+}
+QScrollBar::handle:horizontal { background: $border_soft; border-radius: 4px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: $scrollbar_hover; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+
+QMenu {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item { padding: 7px 24px; border-radius: 6px; }
+QMenu::item:selected { background: $surface_hover; color: $text; }
+
+/* Playlist / album preview modal.
+   Card body ($surface), border ($border), 18px radius and the cover-tinted
+   header are painted by _CardFrame via QPainterPath clip (rounded corners stay
+   transparent on any background); QSS keeps the containers fully transparent. */
+QDialog#PlaylistPreviewDialog { background: transparent; border: none; }
+QFrame#PlaylistPreviewCard,
+QFrame#PlaylistPreviewHeader,
+QFrame#PlaylistPreviewBody {
+    background: transparent;
+    border: none;
+}
+QLabel#PlaylistPreviewTitle {
+    color: $white;
+    font-size: 19px;
+    font-weight: 700;
+    background: transparent;
+}
+QLabel#PlaylistPreviewAuthor {
+    color: #F2F3F5;
+    font-size: 13px;
+    font-weight: 500;
+    background: transparent;
+}
+QLabel#PlaylistPreviewMeta {
+    color: rgba(255, 255, 255, 0.68);
+    font-size: 12px;
+    background: transparent;
+}
+QPushButton#PlaylistPreviewHeaderIcon {
+    background: rgba(255, 255, 255, 0.14);
+    border: none;
+    border-radius: 15px;
+    padding: 0;
+}
+QPushButton#PlaylistPreviewHeaderIcon:hover { background: rgba(255, 255, 255, 0.26); }
+QPushButton#PlaylistPreviewHeaderIcon:pressed { background: rgba(255, 255, 255, 0.32); }
+QPushButton#PlaylistPreviewAction {
+    background: $white;
+    border: none;
+    border-radius: 10px;
+    padding: 0;
+    min-height: 38px;
+    max-height: 38px;
+}
+QPushButton#PlaylistPreviewAction:hover { background: $mix_apply_hover; }
+QPushButton#PlaylistPreviewAction:pressed { background: $mix_apply_pressed; }
+QPushButton#PlaylistPreviewAction:disabled { background: $mix_apply_pressed; }
+QLabel#PlaylistPreviewSectionTitle {
+    color: $white;
+    font-size: 16px;
+    font-weight: 700;
+    background: transparent;
+}
+QLabel#PlaylistPreviewCount {
+    color: #8A8A8E;
+    font-size: 13px;
+    font-weight: 500;
+    background: transparent;
+}
+QLabel#PlaylistPreviewStats {
+    color: #8A8A8E;
+    font-size: 12px;
+    background: transparent;
+}
+QScrollArea#PlaylistPreviewScroll,
+QScrollArea#PlaylistPreviewScroll > QWidget > QWidget,
+QWidget#PlaylistPreviewList {
+    background: transparent;
+    border: none;
+}
+QScrollArea#PlaylistPreviewScroll QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 2px 0;
+}
+QScrollArea#PlaylistPreviewScroll QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 3px;
+    min-height: 24px;
+}
+QScrollArea#PlaylistPreviewScroll QScrollBar::handle:vertical:hover { background: rgba(255, 255, 255, 0.32); }
+QScrollArea#PlaylistPreviewScroll QScrollBar::add-line:vertical,
+QScrollArea#PlaylistPreviewScroll QScrollBar::sub-line:vertical { height: 0; }
+QScrollArea#PlaylistPreviewScroll QScrollBar::add-page:vertical,
+QScrollArea#PlaylistPreviewScroll QScrollBar::sub-page:vertical { background: transparent; }
+QFrame#PlaylistPreviewTrackRow {
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+}
+QFrame#PlaylistPreviewTrackRow:hover { background: $surface_pressed; }
+QFrame#PlaylistPreviewTrackRow[nowPlaying="true"] { background: $surface_hover; }
+QFrame#PlaylistPreviewTrackRow[nowPlaying="true"]:hover { background: $surface_hover; }
+QLabel#PlaylistPreviewTrackTitle {
+    color: #EDEEF0;
+    font-size: 13px;
+    font-weight: 500;
+    background: transparent;
+}
+QFrame#PlaylistPreviewTrackRow[nowPlaying="true"] QLabel#PlaylistPreviewTrackTitle {
+    color: $white;
+    font-weight: 600;
+}
+QLabel#PlaylistPreviewTrackArtist {
+    color: $muted;
+    font-size: 12px;
+    background: transparent;
+}
+QLabel#PlaylistPreviewTrackDuration {
+    color: $muted;
+    font-size: 12px;
+    background: transparent;
+}
+QLabel#PlaylistPreviewEmpty {
+    color: $muted;
+    font-size: 13px;
+    background: transparent;
+}
+QPushButton#PlaylistPreviewShowAll {
+    background: transparent;
+    border: none;
+    color: $accent;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 6px 10px;
+}
+QPushButton#PlaylistPreviewShowAll:hover {
+    background: transparent;
+    border: none;
+    color: $accent_hover;
+}
+QPushButton#PlaylistPreviewShowAll:pressed { background: transparent; color: $accent_press; }
+QPushButton#PlaylistPreviewClose {
+    background: $surface_hover;
+    color: $text;
+    border: 1px solid $border_hover;
+    border-radius: 16px;
+    padding: 0;
+    font-size: 18px;
+    font-weight: 400;
+}
+QPushButton#PlaylistPreviewClose:hover {
+    background: $border_hover;
+    color: $white;
+    border: 1px solid $border_hover;
+}
+QPushButton#PlaylistPreviewClose:pressed { background: $surface_pressed; }
+
+
+/* Settings: appearance theme swatches + autostart checkbox */
+QCheckBox#SettingsCheckBox {
+    color: $text;
+    background: transparent;
+    spacing: 10px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QCheckBox#SettingsCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid $border;
+    background: $field_bg;
+}
+QCheckBox#SettingsCheckBox::indicator:hover {
+    border: 1px solid $accent_hover;
+    background: $surface_hover;
+}
+QCheckBox#SettingsCheckBox::indicator:disabled {
+    border: 1px solid $border_soft;
+    background: $field_bg;
+}
+QCheckBox#SettingsCheckBox::indicator:checked {
+    image: url($checkmark_url);
+    background: $accent;
+    border: 1px solid $accent;
+}
+QCheckBox#SettingsCheckBox::indicator:checked:hover {
+    image: url($checkmark_url);
+    background: $accent_hover;
+    border: 1px solid $accent_hover;
+}
+QCheckBox#SettingsCheckBox::indicator:checked:disabled {
+    image: url($checkmark_url);
+    background: $border;
+    border: 1px solid $border;
+}
+
+/* Settings: segmented sub-tabs / language switch (island capsule, no underline) */
+QFrame#SettingsSubTabsIsland,
+QFrame#SettingsSegmentedIsland {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 12px;
+    padding: 4px 6px;
+}
+QPushButton#SettingsSubTab,
+QPushButton#SettingsSegmentedButton {
+    background: transparent;
+    border: none;
+    border-radius: 9px;
+    padding: 6px 14px;
+    color: $muted_alt;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#SettingsSubTab:hover,
+QPushButton#SettingsSegmentedButton:hover {
+    color: $text;
+    background: $surface_hover;
+}
+QPushButton#SettingsSubTab:checked,
+QPushButton#SettingsSegmentedButton:checked {
+    color: $text;
+    background: $accent_soft;
+}
+QPushButton#SettingsSubTab:checked:hover,
+QPushButton#SettingsSegmentedButton:checked:hover {
+    color: $text;
+    background: $accent_soft_hover;
+}
+
+/* Settings: background dimming slider 0..100 step 5.
+   Custom Material 3 Expressive painter (same track/pill as volume); these
+   QSS rules are the thin rounded fallback for any plain QSlider host. */
+QWidget#DimmingSlider, QSlider#DimmingSlider {
+    background: transparent;
+    border: none;
+    min-height: 26px;
+}
+QSlider#DimmingSlider::groove:horizontal {
+    height: 4px;
+    background: $track_inactive;
+    border-radius: 2px;
+    margin: 11px 0;
+}
+QSlider#DimmingSlider::sub-page:horizontal {
+    background: $accent;
+    border-radius: 2px;
+}
+QSlider#DimmingSlider::add-page:horizontal {
+    background: $track_inactive;
+    border-radius: 2px;
+}
+QSlider#DimmingSlider::handle:horizontal {
+    background: #E1E3E6;
+    width: 4px;
+    height: 16px;
+    margin: -6px -5px;
+    border-radius: 2px;
+    border: none;
+}
+QSlider#DimmingSlider::handle:horizontal:hover,
+QSlider#DimmingSlider::handle:horizontal:pressed {
+    background: $accent_hover;
+    width: 6px;
+    height: 20px;
+    margin: -8px -6px;
+    border-radius: 3px;
+}
+
+/* Equalizer floating card */
+QFrame#EqualizerPopup {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 18px;
+}
+QFrame#EqualizerPopup QLabel {
+    background: transparent;
+}
+QComboBox#EqPresetCombo {
+    background: $field_bg;
+    color: $text;
+    border: 1px solid $border;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 13px;
+}
+QComboBox#EqPresetCombo:hover,
+QComboBox#EqPresetCombo:focus {
+    border: 1px solid $accent_hover;
+}
+QComboBox#EqPresetCombo::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox#EqPresetCombo QAbstractItemView {
+    background: $surface;
+    color: $text;
+    border: 1px solid $border;
+    selection-background-color: $accent_soft;
+    selection-color: $text;
+    outline: 0;
+}
+/* Equalizer band columns: compact Expressive-style painted sliders. */
+#EqBandsRow {
+    background: transparent;
+    border: none;
+}
+QSlider#EqBandSlider {
+    background: transparent;
+    border: none;
+    min-width: 36px;
+    max-width: 36px;
+    outline: 0;
+}
+QSlider#EqBandSlider:focus {
+    border: none;
+    outline: 0;
+}
+
+/* Embedded equalizer card in Settings → General */
+QFrame#EqualizerSettingsCard {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 14px;
+}
+QFrame#EqualizerSettingsCard QLabel {
+    background: transparent;
+}
+QScrollArea#EqChipsScroll {
+    background: transparent;
+    border: none;
+}
+QWidget#EqChipsContent {
+    background: transparent;
+}
+QPushButton#EqPresetChip {
+    background: $field_bg;
+    color: $muted_alt;
+    border: 1px solid $border;
+    border-radius: 13px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 18px;
+}
+QPushButton#EqPresetChip:hover {
+    background: $surface_hover;
+    color: $text;
+    border-color: $border_hover;
+}
+QPushButton#EqPresetChip:checked {
+    background: $accent;
+    color: $accent_text;
+    border: 1px solid $accent;
+}
+QPushButton#EqPresetChip:checked:hover {
+    background: $accent_hover;
+    border-color: $accent_hover;
+}
+QPushButton#EqSavePresetButton {
+    background: transparent;
+    color: $accent_hover;
+    border: 1px solid $accent_soft_border;
+    border-radius: 13px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 18px;
+}
+QPushButton#EqSavePresetButton:hover {
+    background: $accent_soft;
+    color: $text;
+    border-color: $accent_hover;
+}
+QPushButton#EqSavePresetButton:pressed {
+    background: $accent_soft_hover;
+}
+QLineEdit#EqPresetNameEdit {
+    background: $field_bg;
+    color: $text;
+    border: 1px solid $border;
+    border-radius: 9px;
+    padding: 4px 9px;
+    font-size: 12px;
+    min-height: 20px;
+}
+QLineEdit#EqPresetNameEdit:focus {
+    border: 1px solid $accent_hover;
+}
