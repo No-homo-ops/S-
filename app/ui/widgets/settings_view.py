@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QLinearGradient,
     QPainter,
@@ -722,6 +723,8 @@ class SettingsView(QWidget):
         ):
             btn = self._i18n_text(QPushButton(t(key)), key)
             btn.setObjectName("SettingsSegmentedButton")
+            self._fit_segmented_button_width(btn, t(key))
+            btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             btn.setProperty("layoutPreset", preset_id)
             btn.setCheckable(True)
             btn.setAutoExclusive(True)
@@ -778,6 +781,19 @@ class SettingsView(QWidget):
     def set_current_theme(self, theme_id: str | None) -> None:
         self._set_theme_checked(theme_id)
         self.update()
+
+    @staticmethod
+    def _fit_segmented_button_width(button: QPushButton, text: str) -> None:
+        """Reserve enough width so a segmented label (e.g. «Meridus beta») stays on one line."""
+        try:
+            font = QFont(button.font())
+            font.setPixelSize(13)  # matches QPushButton#SettingsSegmentedButton QSS
+            font.setWeight(QFont.Weight.DemiBold)
+            text_width = QFontMetrics(font).horizontalAdvance(str(text or ""))
+            # QSS horizontal padding 2×14px + small safety margin for rounded focus/edges.
+            button.setMinimumWidth(max(72, int(text_width) + 36))
+        except Exception:
+            pass
 
     def _set_layout_preset_checked(self, preset_id: str | None) -> None:
         current = LAYOUT_CLASSIC if str(preset_id or "") == LAYOUT_CLASSIC else LAYOUT_ISLANDS
@@ -855,7 +871,10 @@ class SettingsView(QWidget):
             key = w.property("i18nKey")
             if key and hasattr(w, "setText"):
                 try:
-                    w.setText(t(str(key)))
+                    text = t(str(key))
+                    w.setText(text)
+                    if w in getattr(self, "layout_buttons", {}).values():
+                        self._fit_segmented_button_width(w, text)
                 except Exception:
                     pass
             tooltip_key = w.property("i18nTooltipKey")

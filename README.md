@@ -11,7 +11,7 @@
 
 - Два пресета раскладки интерфейса:
   - **Островковый** (`islands`) — плавающие островки навигации и плеера;
-  - **Классический (сайдбар)** (`meridius_classic`) — левый сайдбар и полноширинная нижняя панель.
+  - **Meridus beta** (`meridius_classic`) — левый сайдбар и полноширинная нижняя панель.
 - Пять тёмных цветовых схем: «Ночной синий», «Чёрный с фиолетовым», «Графит и изумруд», «Уголь и рубин», «Тёмный сланец и янтарь».
 - Русский и английский интерфейс (переключение на лету).
 - Фоновое видео (`mp4`, `webm`, `mkv`, `mov`) или `GIF` с регулировкой затемнения от `0%` до `100%` с шагом `5%`.
@@ -92,17 +92,19 @@ powershell -ExecutionPolicy Bypass -File build_release.ps1
 
 Скрипт `build_release.ps1`:
 
-1. читает версию из `app\version.py` (сейчас `1.0.0`);
+1. читает версию из `app\version.py` (сейчас `0.0.1 Beta`);
 2. запускает PyInstaller с `VKMusicPlayer.spec` (`--onedir`, `--windowed`, имя `VKMusicDesktop`)
    и публикует portable-сборку в `releases\win-unpacked\VKMusicDesktop.exe`;
 3. если найден `ISCC.exe` (Inno Setup 6), компилирует `installer\setup.iss` в
    `releases\VKMusicDesktop-Setup-<версия>.exe`.
 
+Готовый установщик бета-версии лежит в `releases\VKMusicDesktop-Setup-0.0.1 Beta.exe`.
+
 Если Inno Setup 6 не установлен, остаётся готовая portable-сборка; установщик можно собрать
 после установки Inno Setup (`winget install JRSoftware.InnoSetup`) или вручную:
 
 ```powershell
-ISCC.exe /DMyAppVersion=1.0.0 installer\setup.iss
+ISCC.exe /DMyAppVersion="0.0.1 Beta" installer\setup.iss
 ```
 
 `scripts\build_windows.ps1` — отдельный legacy-скрипт сборки в `dist\VKMusicDesktop\`

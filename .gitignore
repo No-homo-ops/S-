@@ -36,6 +36,9 @@ portable.flag
 build/
 dist/
 releases/
+!releases/
+releases/*
+!releases/VKMusicDesktop-Setup-*.exe
 *.spec.bak
 installer/Output/
 
