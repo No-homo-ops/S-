@@ -57,3 +57,4 @@ vkm_cookie_*/
 vkmusic_*/
 vk_auth_*/
 *.tmp
+/releases
