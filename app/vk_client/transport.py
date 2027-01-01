@@ -18,7 +18,7 @@ from .errors import (
     VkNetworkError,
     VkTwoFactorRequired,
 )
-from .models import CaptchaChallenge, UserProfile
+from .models import CaptchaChallenge, UserProfile, positive_user_id
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ PROFILE_TIMEOUT_SEC = 8.0
 PROFILE_RETRY_COUNT = 1
 PROFILE_FIELDS = "photo_200,photo_100,screen_name"
 PROFILE_API_DOMAINS = ("https://api.vk.ru/method/", "https://api.vk.com/method/")
+PROFILE_API_VERSIONS = ("5.199", "5.131")
 
 _SECRET_RE = re.compile(
     r"((?:[\"'])?(?:access_token|code|remixsid)(?:[\"'])?\s*[=:]\s*[\"']?)[^&\s\"',)}]+",
@@ -35,6 +36,41 @@ _SECRET_RE = re.compile(
 
 def _redact_secrets(text: Any) -> str:
     return _SECRET_RE.sub(r"\1***", str(text or ""))
+
+
+def network_error_reason(exc: BaseException | None) -> str:
+    """Short safe exception type for diagnostics: ConnectError/ReadTimeout/SSLError/etc."""
+    if exc is None:
+        return "NetworkError"
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen and len(chain) < 8:
+        seen.add(id(node))
+        chain.append(node)
+        node = node.__cause__ or node.__context__
+    reason = str(getattr(exc, "reason", "") or "").strip()
+    if reason:
+        return reason
+    for item in chain:
+        name = type(item).__name__
+        text = f"{name} {item}".lower()
+        if "certificate_verify_failed" in text or "sslerror" in text or "ssl:" in text or "ssl " in name.lower():
+            return "SSLError"
+        if "readtimeout" in name.lower() or "read timeout" in text:
+            return "ReadTimeout"
+        if "connecttimeout" in name.lower() or "connect timeout" in text:
+            return "ConnectTimeout"
+        if "connect" in name.lower() or "connection" in name.lower() or "all connection attempts" in text:
+            return "ConnectError"
+        if "timeout" in name.lower():
+            return "Timeout"
+    return type(exc).__name__ or "NetworkError"
+
+
+def _is_version_error(code: int, message: str) -> bool:
+    low = (message or "").lower()
+    return code in (8,) or "version" in low or "верси" in low or "v is invalid" in low
 
 
 @dataclass(slots=True, frozen=True)
@@ -133,7 +169,12 @@ class VkTransport:
             if attempt < attempts - 1:
                 import time
                 time.sleep(self.config.backoff_sec * (2 ** attempt))
-        raise VkNetworkError(_redact_secrets(str(last_exc) if last_exc else "Network error"))
+        err = VkNetworkError(_redact_secrets(str(last_exc) if last_exc else "Network error"))
+        try:
+            setattr(err, "reason", network_error_reason(last_exc))
+        except Exception:
+            pass
+        raise err from last_exc
 
 
 def _profile_request_json(
@@ -161,29 +202,19 @@ def fetch_profile_payload(
     transport: Any,
     access_token: str,
     *,
-    user_id: int = 0,
+    user_id: int | None = None,
     captcha_sid: str | None = None,
     captcha_key: str | None = None,
     preferred_domain: str | None = None,
 ) -> dict[str, Any]:
     """Fetch current VK profile: users.get -> account.getProfileInfo, api.vk.ru -> api.vk.com.
 
-    Returns the raw profile dict (first_name/last_name/screen_name/photo_200...).
-    Error code 5 is raised immediately (expired/revoked token, no retry loop).
+    `users.get` is called WITHOUT user_ids when user_id is unknown/<=0 (VK returns
+    the token owner), and with user_ids=str(id) only for a positive id. Supports
+    v=5.199 with fallback to v=5.131 on version errors. Error code 5 raises
+    VkAuthError immediately (expired/revoked token, no fallback loop).
     """
-    base: dict[str, Any] = {"access_token": access_token, "v": "5.199"}
-    if captcha_sid:
-        base["captcha_sid"] = str(captcha_sid)
-    if captcha_key:
-        base["captcha_key"] = str(captcha_key)
-    users_params = dict(base)
-    users_params["fields"] = PROFILE_FIELDS
-    if user_id:
-        users_params["user_ids"] = str(int(user_id))
-    specs: list[tuple[str, dict[str, Any]]] = [
-        ("users.get", users_params),
-        ("account.getProfileInfo", dict(base)),
-    ]
+    uid = positive_user_id(user_id)
     domains = list(PROFILE_API_DOMAINS)
     pref = str(preferred_domain or "").strip().lower()
     if "vk.ru" in pref:
@@ -194,69 +225,130 @@ def fetch_profile_payload(
     last_error: Exception | None = None
     network_error: Exception | None = None
     attempted = False
-    for method, params in specs:
-        for domain in domains:
-            url = domain + method
-            # Only the primary endpoint gets the transport-level retry so an
-            # offline/failing network cannot multiply timeouts across fallbacks.
-            retries = PROFILE_RETRY_COUNT if not attempted else 0
-            attempted = True
-            try:
-                payload = _profile_request_json(transport, url, params, retries=retries)
-            except (VkAuthError, VkCaptchaRequired, VkTwoFactorRequired):
-                raise
-            except Exception as e:
-                if isinstance(e, (VkNetworkError, TimeoutError, ConnectionError)):
-                    safe_e = VkNetworkError(redact_auth_secrets_text(str(e)))
-                    last_error = safe_e
-                    network_error = safe_e
-                else:
-                    last_error = e
-                continue
-            if isinstance(payload, dict) and "error" in payload:
-                err = payload.get("error") or {}
-                code = int(err.get("error_code") or 0)
-                message = redact_auth_secrets_text(str(err.get("error_msg") or "VK API error"))
-                if code == 5:
-                    raise VkAuthError(code=5, message=message, method=method)
-                if code == 14:
-                    raise VkCaptchaRequired(
-                        CaptchaChallenge(
-                            sid=str(err.get("captcha_sid") or ""),
-                            img_url=str(err.get("captcha_img") or ""),
-                            redirect_url=err.get("redirect_uri"),
-                        ),
-                        method=method,
-                    )
-                last_error = VkApiError(code=code, message=message, method=method)
-                continue
-            response = payload.get("response") if isinstance(payload, dict) else None
-            if isinstance(response, list) and response:
-                response = response[0]
-            if isinstance(response, dict) and (
-                response.get("first_name") or response.get("last_name") or response.get("id")
-            ):
+
+    def request_endpoint(
+        method: str,
+        domain: str,
+        version: str,
+        extra: Mapping[str, Any],
+    ) -> tuple[Any | None, tuple[str, int, str] | None]:
+        nonlocal attempted, last_error, network_error
+        params: dict[str, Any] = {
+            "access_token": access_token,
+            "v": version,
+            **dict(extra),
+        }
+        if captcha_sid:
+            params["captcha_sid"] = str(captcha_sid)
+        if captcha_key:
+            params["captcha_key"] = str(captcha_key)
+        url = domain + method
+        # Only the primary endpoint gets transport-level retry so offline/failing
+        # network cannot multiply timeouts across all fallbacks.
+        retries = PROFILE_RETRY_COUNT if not attempted else 0
+        attempted = True
+        try:
+            payload = _profile_request_json(transport, url, params, retries=retries)
+        except (VkAuthError, VkCaptchaRequired, VkTwoFactorRequired):
+            raise
+        except Exception as e:
+            if isinstance(e, (VkNetworkError, TimeoutError, ConnectionError)):
+                safe_e = VkNetworkError(redact_auth_secrets_text(str(e)))
+                try:
+                    setattr(safe_e, "reason", getattr(e, "reason", None) or network_error_reason(e))
+                except Exception:
+                    pass
+                last_error = safe_e
+                network_error = safe_e
+                return None, ("network", 0, type(e).__name__)
+            last_error = e
+            return None, ("exception", 0, type(e).__name__)
+        if isinstance(payload, dict) and "error" in payload:
+            err = payload.get("error") or {}
+            code = int(err.get("error_code") or 0)
+            message = redact_auth_secrets_text(str(err.get("error_msg") or "VK API error"))
+            if code == 5:
+                raise VkAuthError(code=5, message=message, method=method)
+            if code == 14:
+                raise VkCaptchaRequired(
+                    CaptchaChallenge(
+                        sid=str(err.get("captcha_sid") or ""),
+                        img_url=str(err.get("captcha_img") or ""),
+                        redirect_url=err.get("redirect_uri"),
+                    ),
+                    method=method,
+                )
+            last_error = VkApiError(code=code, message=message, method=method)
+            return None, ("api", code, message)
+        response = payload.get("response") if isinstance(payload, dict) else None
+        if isinstance(response, list):
+            response = response[0] if response else None
+        return response, None
+
+    def valid_profile_response(method: str, response: Any) -> bool:
+        if not isinstance(response, dict):
+            return False
+        if method == "users.get":
+            return bool(
+                positive_user_id(response.get("id") or response.get("user_id"))
+                or response.get("first_name")
+                or response.get("last_name")
+                or response.get("screen_name")
+            )
+        return bool(
+            response.get("first_name")
+            or response.get("last_name")
+            or response.get("screen_name")
+            or positive_user_id(response.get("id") or response.get("user_id"))
+            or response.get("photo_200")
+        )
+
+    # 1) users.get: no user_ids when unknown -> owner profile; user_ids=str(id) when known.
+    users_extra: dict[str, Any] = {"fields": PROFILE_FIELDS}
+    if uid is not None:
+        users_extra["user_ids"] = str(uid)
+    for domain in domains:
+        for version in PROFILE_API_VERSIONS:
+            response, err = request_endpoint("users.get", domain, version, users_extra)
+            if err is not None:
+                kind, code, message = err
+                if kind == "api" and _is_version_error(code, message) and version != PROFILE_API_VERSIONS[-1]:
+                    continue
+                break
+            if valid_profile_response("users.get", response):
                 return response
-            # Empty/malformed response: keep a more specific previous error.
-            if last_error is None:
-                last_error = VkAuthError(code=5, message="Не удалось получить профиль", method=method)
+            # Empty/malformed users.get -> next domain / account.getProfileInfo fallback.
+            break
+
+    # 2) account.getProfileInfo fallback (also works without user_ids).
+    for domain in domains:
+        for version in PROFILE_API_VERSIONS:
+            response, err = request_endpoint("account.getProfileInfo", domain, version, {})
+            if err is not None:
+                kind, code, message = err
+                if kind == "api" and _is_version_error(code, message) and version != PROFILE_API_VERSIONS[-1]:
+                    continue
+                break
+            if valid_profile_response("account.getProfileInfo", response):
+                return response
+            break
+
     if network_error is not None and not isinstance(last_error, VkApiError):
         raise network_error
     if last_error is not None:
         raise last_error
-    raise VkAuthError(code=5, message="Не удалось получить профиль", method="users.get")
+    raise VkClientError("empty_response")
 
 
 def redact_auth_secrets_text(text: Any) -> str:
     return _redact_secrets(text)
 
 
-def profile_from_payload(payload: Mapping[str, Any] | None, *, fallback_user_id: int = 0) -> UserProfile:
+def profile_from_payload(payload: Mapping[str, Any] | None, *, fallback_user_id: int | None = None) -> UserProfile:
     data = payload if isinstance(payload, Mapping) else {}
-    try:
-        uid = int(data.get("id") or data.get("user_id") or fallback_user_id or 0)
-    except (TypeError, ValueError):
-        uid = int(fallback_user_id or 0)
+    uid = positive_user_id(data.get("id") or data.get("user_id"))
+    if uid is None:
+        uid = positive_user_id(fallback_user_id)
     screen = str(data.get("screen_name") or data.get("domain") or "").strip() or None
     photo = (
         data.get("photo_200")

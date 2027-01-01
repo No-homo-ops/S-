@@ -54,7 +54,7 @@ from app.ui.widgets.background_media import DimmingSlider, snap_dimming
 from app.ui.widgets.equalizer_card import EqualizerCard
 from app.vk_client.auth import friendly_oauth_error, oauth_error_from_text
 from app.vk_client.errors import VkAuthError
-from app.vk_client.models import UserProfile
+from app.vk_client.models import UserProfile, positive_user_id
 from app.workers.tasks import run_task
 
 log = logging.getLogger(__name__)
@@ -104,6 +104,54 @@ def sanitize_sensitive(text: Any, *secrets: str) -> str:
     s = CODE_PARAM_RE.sub(r"\1***", s)
     s = REMIXSID_RE.sub(r"\1***", s)
     return s
+
+
+def profile_error_detail(exc: BaseException) -> str:
+    """Short safe profile error reason for log/tooltip: VK code+msg or exception type."""
+    code = int(getattr(exc, "code", 0) or 0)
+    raw_message = str(getattr(exc, "message", "") or "").strip()
+    if raw_message:
+        safe_msg = sanitize_sensitive(raw_message)[:180]
+        if code:
+            return f"VK error_code {code}: {safe_msg}"
+        return safe_msg
+    if code:
+        return f"VK error_code {code}"
+    text = sanitize_sensitive(str(exc or ""))[:180]
+    if "empty_response" in text.lower() or "empty_response" in type(exc).__name__.lower():
+        return "empty_response"
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    node: BaseException | None = exc
+    while node is not None and id(node) not in seen and len(chain) < 8:
+        seen.add(id(node))
+        chain.append(node)
+        node = node.__cause__ or node.__context__
+    reason = str(getattr(exc, "reason", "") or "").strip()
+    if not reason:
+        for item in chain:
+            name = type(item).__name__
+            low = f"{name} {item}".lower()
+            if "certificate_verify_failed" in low or "sslerror" in low or "ssl:" in low or "ssl " in name.lower():
+                reason = "SSLError"
+                break
+            if "readtimeout" in name.lower() or "read timeout" in low:
+                reason = "ReadTimeout"
+                break
+            if "connecttimeout" in name.lower() or "connect timeout" in low:
+                reason = "ConnectTimeout"
+                break
+            if "connect" in name.lower() or "connection" in name.lower() or "all connection attempts" in low:
+                reason = "ConnectError"
+                break
+            if "timeout" in name.lower():
+                reason = "Timeout"
+                break
+    if not reason:
+        reason = type(exc).__name__ or "UnknownError"
+    if text and text.lower() not in (reason.lower(), type(exc).__name__.lower()):
+        return f"{reason}: {text}"
+    return reason
 
 
 def format_bytes(size: int | float) -> str:
@@ -856,7 +904,7 @@ class SettingsView(QWidget):
             self.guest_avatar_label.setPixmap(initials_avatar_pixmap("VK", size=56))
             if not self._avatar_url and hasattr(self, "account_name_label"):
                 name = self.account_name_label.text()
-                if name and name != "id0":
+                if name and name not in ("id0", "VK"):
                     self.avatar_label.setPixmap(initials_avatar_pixmap(initials_for(name), size=56))
         except Exception:
             pass
@@ -974,7 +1022,7 @@ class SettingsView(QWidget):
         name_col = QVBoxLayout()
         name_col.setContentsMargins(0, 0, 0, 0)
         name_col.setSpacing(3)
-        self.account_name_label = QLabel("id0")
+        self.account_name_label = QLabel("VK")
         self.account_name_label.setObjectName("SettingsPrimaryText")
         self.account_id_label = QLabel("")
         self.account_id_label.setObjectName("Muted")
@@ -1383,13 +1431,18 @@ class SettingsView(QWidget):
         if self.account_status_label.property("state") != state:
             self.account_status_label.setProperty("state", state)
             self._repolish(self.account_status_label)
+        if self._account_status_kind not in ("expired", "refresh_failed"):
+            try:
+                self.account_status_label.setToolTip("")
+            except RuntimeError:
+                pass
 
     def _persist_profile_cache(self, profile: Any, *, avatar_path: str | None = None) -> None:
         if profile is None:
             return
         try:
-            uid = int(getattr(profile, "user_id", 0) or 0)
-            if uid <= 0:
+            uid = positive_user_id(getattr(profile, "user_id", None))
+            if uid is None:
                 return
             screen = str(getattr(profile, "screen_name", None) or getattr(profile, "domain", None) or "").strip()
             photo = str(getattr(profile, "photo_url", None) or "").strip()
@@ -1429,6 +1482,7 @@ class SettingsView(QWidget):
                     and all(existing.get(k) == v for k, v in record.items())
                 ):
                     return  # unchanged -> avoid needless SQLite writes on tab switches
+                profiles.pop("0", None)
                 profiles[str(uid)] = record
                 payload = dict(record)
                 payload["profiles"] = profiles
@@ -1437,6 +1491,9 @@ class SettingsView(QWidget):
             log.debug("Не удалось сохранить кэш профиля VK", exc_info=True)
 
     def _load_persisted_profile(self, uid: int) -> Any | None:
+        uid = positive_user_id(uid) or 0
+        if uid <= 0:
+            return None
         try:
             state_repo = getattr(self.host, "state_repo", None)
             if state_repo is None:
@@ -1452,10 +1509,9 @@ class SettingsView(QWidget):
             rec = profiles.get(str(uid)) if isinstance(profiles, dict) else None
         if not isinstance(rec, dict):
             return None
-        try:
-            rec_uid = int(rec.get("user_id") or uid)
-        except (TypeError, ValueError):
-            rec_uid = int(uid)
+        rec_uid = positive_user_id(rec.get("user_id")) or uid
+        if rec_uid <= 0:
+            return None
         screen = str(rec.get("screen_name") or rec.get("domain") or "").strip() or None
         return UserProfile(
             user_id=rec_uid,
@@ -1471,48 +1527,62 @@ class SettingsView(QWidget):
         """Remember a profile that was just validated during login (skip immediate refetch)."""
         if profile is None:
             return
-        try:
-            uid = int(getattr(profile, "user_id", 0) or 0)
-        except (TypeError, ValueError):
-            uid = 0
-        if uid > 0:
+        uid = positive_user_id(getattr(profile, "user_id", None))
+        if uid is not None:
             self._profile_cache[uid] = profile
-        self._profile_failed_token = None
-        self._profile_expired_token = None
-        self._profile_validated_token = str(token_key or "") or None
+            self._profile_failed_token = None
+            self._profile_expired_token = None
+            self._profile_validated_token = str(token_key or "") or None
+        else:
+            self._profile_validated_token = None
 
-    def _clear_profile_loading(self, uid: int) -> None:
+    def _clear_profile_loading(self, uid: int | None) -> None:
         if self._profile_loading_uid != uid:
             return
         self._profile_loading_uid = None
-        if self._profile_cache.get(uid) is not None:
+        if uid is None and self._account_status_kind in ("connected", "refresh_failed", "expired"):
+            # Success/error handlers already set real labels/status; just clear marker.
+            return
+        safe_uid = positive_user_id(uid)
+        if safe_uid is not None and self._profile_cache.get(safe_uid) is not None:
             return
         try:
             current = self._current_account_uid()
-            if current and int(current) != int(uid):
+            if current and safe_uid is not None and int(current) != int(safe_uid):
                 return
-            self.account_name_label.setText(f"id{uid}")
-            self.account_id_label.setText(f"user_id: {uid} (id{uid})")
-            self.avatar_label.setPixmap(initials_avatar_pixmap(initials_for("", uid), size=56))
+            if safe_uid is not None:
+                self.account_name_label.setText(f"id{safe_uid}")
+                self.account_id_label.setText(f"user_id: {safe_uid} (id{safe_uid})")
+                self.avatar_label.setPixmap(initials_avatar_pixmap(initials_for("", safe_uid), size=56))
+            else:
+                self.account_name_label.setText("VK")
+                self.account_id_label.setText("")
+                self.avatar_label.setPixmap(initials_avatar_pixmap("VK", size=56))
         except RuntimeError:
             pass
 
-    def _handle_profile_error(self, uid: int, token_key: str, exc: BaseException) -> None:
-        cached = self._profile_cache.get(uid)
+    def _handle_profile_error(self, uid: int | None, token_key: str, exc: BaseException) -> None:
+        safe_uid = positive_user_id(uid)
+        cached = self._profile_cache.get(safe_uid) if safe_uid is not None else None
         code = int(getattr(exc, "code", 0) or 0)
         expired = isinstance(exc, VkAuthError) and code == 5
+        detail = profile_error_detail(exc)
         self._profile_failed_token = token_key
         if expired:
             self._profile_expired_token = token_key
         self._clear_profile_loading(uid)
         self._set_account_status("expired" if expired else "refresh_failed")
+        try:
+            self.account_status_label.setToolTip(detail)
+        except RuntimeError:
+            pass
         log.warning(
-            "VK profile load failed: uid=%s code=%s kind=%s cached=%s error=%s",
+            "VK profile load failed: uid=%s code=%s kind=%s cached=%s reason=%s",
             uid,
             code,
             type(exc).__name__,
             cached is not None,
-            sanitize_sensitive(str(exc)),
+            detail,
         )
 
     def _avatar_pixmap_for(self, profile: Any, *, size: int = 56) -> QPixmap | None:
@@ -1573,7 +1643,7 @@ class SettingsView(QWidget):
             return
 
         session = client.session
-        uid = int(getattr(session, "user_id", 0) or 0)
+        uid = positive_user_id(getattr(session, "user_id", None))
         token_key = str(getattr(session, "access_token", "") or "")
         token_changed = token_key != self._profile_last_token
         if token_changed:
@@ -1591,8 +1661,8 @@ class SettingsView(QWidget):
         if not token_changed and self._account_status_kind not in ("expired", "refresh_failed"):
             self._set_account_status("connected")
 
-        cached = self._profile_cache.get(uid)
-        if cached is None:
+        cached = self._profile_cache.get(uid) if uid is not None else None
+        if cached is None and uid is not None:
             cached = self._load_persisted_profile(uid)
             if cached is not None:
                 self._profile_cache[uid] = cached
@@ -1614,14 +1684,21 @@ class SettingsView(QWidget):
         elif not token_key or auto_blocked:
             # Known expired/failed token: do not leave the loading caption stuck.
             self._profile_loading_uid = None
-            self.account_name_label.setText(f"id{uid}")
-            self.account_id_label.setText(f"user_id: {uid} (id{uid})")
-            self.avatar_label.setPixmap(initials_avatar_pixmap(initials_for("", uid), size=56))
+            placeholder_name = f"id{uid}" if uid is not None else "VK"
+            placeholder_id = f"user_id: {uid} (id{uid})" if uid is not None else ""
+            self.account_name_label.setText(placeholder_name)
+            self.account_id_label.setText(placeholder_id)
+            self.avatar_label.setPixmap(
+                initials_avatar_pixmap(initials_for("", uid) if uid is not None else "VK", size=56)
+            )
             self.profile_changed.emit(UserProfile(user_id=uid))
         else:
-            self.account_name_label.setText(f"id{uid}")
-            self.account_id_label.setText(t("account.loading_profile").format(uid=uid))
-            self.avatar_label.setPixmap(initials_avatar_pixmap(initials_for("", uid), size=56))
+            self.account_name_label.setText(f"id{uid}" if uid is not None else "VK")
+            loading_text = t("account.loading_profile").format(uid=uid) if uid is not None else ""
+            self.account_id_label.setText(loading_text)
+            self.avatar_label.setPixmap(
+                initials_avatar_pixmap(initials_for("", uid) if uid is not None else "VK", size=56)
+            )
             # Classic sidebar must not keep a previous account's name/avatar
             # while the new profile is loading (or if loading fails).
             self.profile_changed.emit(UserProfile(user_id=uid))
@@ -1648,17 +1725,23 @@ class SettingsView(QWidget):
             self._load_profile_async(client, uid, token_key, force=force_profile)
 
     def set_profile(self, profile: Any) -> None:
-        uid = int(getattr(profile, "user_id", 0) or 0)
+        uid = positive_user_id(getattr(profile, "user_id", None))
         if self._logout_confirm_active and self._logout_confirm_uid not in (None, uid):
             self.cancel_logout_confirmation()
-        self._profile_cache[uid] = profile
-        name = str(getattr(profile, "display_name", "") or f"id{uid}")
+        if uid is not None:
+            self._profile_cache[uid] = profile
+        name = str(getattr(profile, "display_name", "") or ("VK" if uid is None else f"id{uid}"))
         domain = getattr(profile, "domain", None) or getattr(profile, "screen_name", None)
         self.account_name_label.setText(name)
-        id_line = f"user_id: {uid} (id{uid})"
+        id_line = f"user_id: {uid} (id{uid})" if uid is not None else ""
         if domain:
-            id_line += f"  ·  vk.com/{domain}"
+            id_part = f"vk.com/{domain}"
+            id_line = f"{id_line}  ·  {id_part}" if id_line else id_part
         self.account_id_label.setText(id_line)
+        try:
+            self.account_status_label.setToolTip("")
+        except RuntimeError:
+            pass
 
         photo_url = str(getattr(profile, "photo_url", None) or "").strip()
         pix = self._avatar_pixmap_for(profile, size=56)
@@ -1844,7 +1927,7 @@ class SettingsView(QWidget):
             return Path(audio_dir).parent
         return Path(getattr(cs, "data_dir", default_data_dir())) / "cache"
 
-    def _load_profile_async(self, client: Any, uid: int, token_key: str, *, force: bool = False) -> None:
+    def _load_profile_async(self, client: Any, uid: int | None, token_key: str, *, force: bool = False) -> None:
         if not token_key:
             self._handle_profile_error(uid, token_key, VkAuthError(code=5, message="Пустой токен", method="users.get"))
             return
@@ -1857,6 +1940,9 @@ class SettingsView(QWidget):
 
         def work():
             try:
+                getter = getattr(client, "get_current_profile", None)
+                if callable(getter):
+                    return ("ok", getter())
                 return ("ok", client.get_profile())
             except Exception as e:
                 return ("error", e)
@@ -1872,15 +1958,17 @@ class SettingsView(QWidget):
                 self._profile_task = None
                 status, value = payload if isinstance(payload, tuple) and len(payload) == 2 else ("error", payload)
                 if status == "ok" and value is not None:
-                    profile_uid = int(getattr(value, "user_id", uid) or uid)
+                    profile_uid = positive_user_id(getattr(value, "user_id", None))
+                    if profile_uid is None:
+                        self._handle_profile_error(uid, token_key, ValueError("empty_response"))
+                        return
                     self._profile_cache[profile_uid] = value
                     self._profile_failed_token = None
                     self._profile_expired_token = None
                     self._profile_loading_uid = None
                     self._profile_validated_token = token_key
                     self.set_profile(value)
-                    if profile_uid == uid:
-                        self._set_account_status("connected")
+                    self._set_account_status("connected")
                     log.info(
                         "VK profile loaded: uid=%s screen_name=%s photo=%s",
                         profile_uid,

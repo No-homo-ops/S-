@@ -24,6 +24,15 @@ datas = [
     (str(ROOT / "app" / "ui" / "styles"), "app/ui/styles"),
     (str(ROOT / "app" / "ui" / "assets"), "app/ui/assets"),
 ]
+# Explicit CA bundle for clean Windows machines / frozen builds.
+try:
+    import certifi as _certifi
+
+    _certifi_ca = Path(_certifi.where())
+    if _certifi_ca.is_file():
+        datas.append((str(_certifi_ca), "certifi"))
+except Exception:
+    pass
 
 # Include any other project .qss / .json resources (outside build/dist/userdata).
 _known_dirs = {(ROOT / "app" / "ui" / "styles").resolve(), (ROOT / "app" / "ui" / "assets").resolve()}

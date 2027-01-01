@@ -40,6 +40,10 @@ from urllib.parse import urlparse
 
 import httpx
 
+from app.http_pool import ca_bundle_path
+
+from .models import positive_user_id
+
 log = logging.getLogger(__name__)
 
 VK_DOMAINS = ("vk.ru", "vk.com")
@@ -987,6 +991,7 @@ def request_web_token(
             headers=base_headers,
             timeout=httpx.Timeout(timeout),
             follow_redirects=True,
+            verify=ca_bundle_path(),
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
         )
     except Exception as e:
@@ -2212,6 +2217,122 @@ def make_session_from_stored_cookies(
         require_domain=None,
         user_agent=user_agent,
     )
+
+
+def _page_json_string(text: str, key: str) -> str:
+    match = re.search(r'"' + re.escape(key) + r'"\s*:\s*("(?:\\.|[^"\\])*")', str(text or ""))
+    if not match:
+        return ""
+    try:
+        value = json.loads(match.group(1))
+    except Exception:
+        return ""
+    return str(value or "").strip()
+
+
+def _extract_profile_from_page(page_text: str) -> dict[str, Any] | None:
+    """Extract basic VK profile fields from an authorized vk.ru HTML/JS page."""
+    raw = str(page_text or "")
+    if not raw:
+        return None
+
+    def first_positive_id(*keys: str) -> int | None:
+        for key in keys:
+            match = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?(\d+)', raw)
+            if match:
+                uid = positive_user_id(match.group(1))
+                if uid is not None:
+                    return uid
+        return None
+
+    uid = first_positive_id("user_id", "uid", "viewer_id")
+    first_name = _page_json_string(raw, "first_name")
+    last_name = _page_json_string(raw, "last_name")
+    screen_name = (
+        _page_json_string(raw, "screen_name")
+        or _page_json_string(raw, "domain")
+    )
+    if uid is None and (first_name or last_name or screen_name):
+        idx = raw.find('"first_name"')
+        if idx < 0:
+            idx = raw.find('"screen_name"')
+        if idx >= 0:
+            nearby = raw[max(0, idx - 1500): idx + 3000]
+            for key in ("user_id", "uid", "id"):
+                match = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?(\d+)', nearby)
+                if match:
+                    uid = positive_user_id(match.group(1))
+                    if uid is not None:
+                        break
+    if uid is None:
+        return None
+    photo = ""
+    for key in ("photo_200", "photo_100", "photo_200_orig", "photo_max_orig"):
+        photo = _page_json_string(raw, key)
+        if photo:
+            break
+    if not photo:
+        match = re.search(r'https:(?:\\?/){2}[^"\'\s\\]+userphoto[^"\'\s\\]+', raw)
+        if match:
+            photo = match.group(0).replace("\\/", "/")
+    return {
+        "id": uid,
+        "first_name": first_name,
+        "last_name": last_name,
+        "screen_name": screen_name,
+        "photo_200": photo or None,
+    }
+
+
+def fetch_profile_from_web_pages(
+    cookie_session: VkWebSessionCookies | None,
+    *,
+    timeout: float = 8.0,
+    client_factory: Callable[..., httpx.Client] | None = None,
+) -> dict[str, Any] | None:
+    """Cookie-session fallback: read basic profile fields from vk.ru/audio and vk.ru/feed."""
+    if cookie_session is None or not getattr(cookie_session, "has_auth", False):
+        return None
+    jar = build_httpx_cookies(cookie_session.cookies)
+    headers = {
+        "User-Agent": cookie_session.user_agent or CHROME_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+    }
+    factory = client_factory or httpx.Client
+    try:
+        client = factory(
+            cookies=jar,
+            headers=headers,
+            timeout=httpx.Timeout(timeout),
+            follow_redirects=True,
+            verify=ca_bundle_path(),
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+        )
+    except Exception:
+        return None
+    best: dict[str, Any] | None = None
+    with client:
+        for url in ("https://vk.ru/audio", "https://vk.ru/feed"):
+            try:
+                resp = client.get(url, follow_redirects=True)
+            except Exception:
+                continue
+            if int(getattr(resp, "status_code", 0) or 0) != 200:
+                continue
+            payload = _extract_profile_from_page(str(getattr(resp, "text", "") or ""))
+            if not payload:
+                continue
+            if (
+                payload.get("first_name")
+                or payload.get("last_name")
+                or payload.get("screen_name")
+                or payload.get("photo_200")
+            ):
+                return payload
+            if best is None:
+                best = payload
+    return best
 
 
 def domain_auth_from_cookies(cookies: Iterable[Any]) -> dict[str, dict[str, bool]]:

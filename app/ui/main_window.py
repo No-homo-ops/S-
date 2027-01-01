@@ -92,7 +92,7 @@ from app.ui.widgets.track_list import TrackListWidget
 from app.vk_client.auth import AuthManager, browser_friendly_error
 from app.vk_client.client import VKClient
 from app.vk_client.errors import VkAuthError, VkCaptchaRequired, VkClientError, VkNetworkError, VkTwoFactorRequired
-from app.vk_client.models import AuthSession, CaptchaSolution, Track
+from app.vk_client.models import AuthSession, CaptchaSolution, Track, positive_user_id
 from app.vk_client.web_session import (
     FallbackControl,
     TemporaryChromiumSession,
@@ -1096,6 +1096,12 @@ class MainWindow(QMainWindow):
         self._classic_profile = profile
         try:
             self.classic_sidebar.set_profile(profile)
+        except Exception:
+            pass
+        try:
+            uid = positive_user_id(getattr(profile, "user_id", None))
+            if uid is not None and getattr(self, "vk_client", None) is not None:
+                self.login_btn.setText(f"VK: id{uid}")
         except Exception:
             pass
 
@@ -2367,7 +2373,7 @@ class MainWindow(QMainWindow):
                                             setattr(session_obj, "_auth_completed", True)
                                         except Exception:
                                             pass
-                                        uid = int(getattr(token_res, "user_id", 0) or 0)
+                                        uid = positive_user_id(getattr(token_res, "user_id", None))
                                         log.info(
                                             "Вход через сайт: web_token ok — сохранение в keyring (user_id=%s)",
                                             uid or "—",
@@ -2392,13 +2398,13 @@ class MainWindow(QMainWindow):
                                         else:
                                             log.info(
                                                 "Вход через сайт: web_token ok — сессия сохранена в keyring (user_id=%s)",
-                                                session.user_id,
+                                                session.user_id or "—",
                                             )
                                             # Close the login browser BEFORE any profile/library loading.
                                             close_auth_browser("web_token_ok")
                                             log.info(
                                                 "Вход через сайт: web_token ok — окно браузера закрыто, опрос CDP остановлен (user_id=%s)",
-                                                session.user_id,
+                                                session.user_id or "—",
                                             )
                                             final_result = {
                                                 "stage": "browser_login",
@@ -2556,19 +2562,19 @@ class MainWindow(QMainWindow):
             self._on_settings_login_error(e, token="")
             return
         token_value = str(getattr(session, "access_token", "") or "")
-        uid = int(getattr(session, "user_id", 0) or 0)
+        uid = positive_user_id(getattr(session, "user_id", None))
         log.info(
             "Вход через сайт: emit завершения входа получен в GUI-потоке (user_id=%s)",
-            uid,
+            uid or "—",
         )
         log.info(
             "Вход через сайт: обновление vk_client и вызов обновления карточки «Аккаунт VK» / Meridus beta (user_id=%s)",
-            uid,
+            uid or "—",
         )
         self._finish_settings_login(client, profile, token=token_value)
         log.info(
             "Вход через сайт: карточка «Аккаунт VK» и левый сайдбар Meridus beta обновлены (user_id=%s)",
-            uid,
+            uid or "—",
         )
 
     def _start_settings_login(self, raw_text: str) -> None:
@@ -2701,11 +2707,17 @@ class MainWindow(QMainWindow):
                 self.settings_view.set_profile(profile)
             except Exception:
                 pass
-        uid = int(getattr(client.session, "user_id", 0) or 0)
+        uid = positive_user_id(getattr(client.session, "user_id", None))
+        auth_text = (
+            f"Вход выполнен: id{uid}. Токен проверен и сохранён в Windows Credential Manager — "
+            "после перезапуска сессия восстановится автоматически."
+            if uid is not None
+            else "Вход выполнен. Токен проверен и сохранён в Windows Credential Manager — "
+            "профиль подгружается автоматически."
+        )
         self.settings_view.set_auth_status(
             "ok",
-            f"Вход выполнен: id{uid}. Токен проверен и сохранён в Windows Credential Manager — "
-            "после перезапуска сессия восстановится автоматически.",
+            auth_text,
             token=token,
         )
         self.status.showMessage("Вход в VK выполнен. Токен сохранён в Credential Manager.")
@@ -2830,8 +2842,13 @@ class MainWindow(QMainWindow):
             force_profile=bool(client is not None and refresh_profile)
         )
         if client:
-            self.login_btn.setText(f"VK: id{client.session.user_id}")
-            self.status.showMessage(f"VK подключён (id{client.session.user_id})")
+            uid = positive_user_id(getattr(client.session, "user_id", None))
+            if uid is not None:
+                self.login_btn.setText(f"VK: id{uid}")
+                self.status.showMessage(f"VK подключён (id{uid})")
+            else:
+                self.login_btn.setText("VK: профиль загружается…")
+                self.status.showMessage("VK подключён, профиль загружается…")
             # Load VK library and playlists automatically in background without
             # yanking the user off the current tab.
             self.load_my_music(activate=False)

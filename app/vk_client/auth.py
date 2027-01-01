@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol
@@ -18,7 +19,7 @@ from .errors import (
     VkNetworkError,
     VkTwoFactorRequired,
 )
-from .models import AuthSession, UserProfile, WebCookie
+from .models import AuthSession, UserProfile, WebCookie, positive_user_id
 from .transport import TransportConfig, VkTransport
 
 log = logging.getLogger(__name__)
@@ -146,7 +147,7 @@ class KeyringTokenStore:
                     {"name": name, "value": value, "domain": domain, "path": path}
                 )
         payload = {
-            "user_id": session.user_id,
+            "user_id": positive_user_id(session.user_id),
             "access_token": session.access_token,
             "expires_at": session.expires_at.isoformat() if session.expires_at else None,
             "scopes": list(session.scopes),
@@ -256,7 +257,7 @@ class KeyringTokenStore:
                         )
                     )
             return AuthSession(
-                user_id=int(data["user_id"]),
+                user_id=positive_user_id(data.get("user_id")),
                 access_token=str(data["access_token"]),
                 expires_at=expires_at,
                 scopes=tuple(data.get("scopes") or ()),
@@ -407,7 +408,7 @@ class AuthManager:
                 )
             )
         return AuthSession(
-            user_id=int(user_id or 0),
+            user_id=positive_user_id(user_id),
             access_token=token,
             expires_at=AuthManager._expires_at_from_result(token_result),
             web_session=True,
@@ -417,12 +418,14 @@ class AuthManager:
             browser=browser,
         )
 
-    def _resolve_web_user_id(self, token: str) -> int:
-        """Read user_id via users.get when web_token/audio page did not include it."""
+    def _resolve_web_user_id(self, token: str, cookie_session: Any = None) -> int | None:
+        """Read positive user_id via users.get (no user_ids) and cookie-page fallback."""
+        from .transport import profile_from_payload
+
         try:
             profile = self._fetch_profile(str(token))
-            uid = int(getattr(profile, "user_id", 0) or 0)
-            if uid > 0:
+            uid = positive_user_id(profile.user_id)
+            if uid is not None:
                 log.info("Вход через сайт: user_id дочитан через users.get (user_id=%s)", uid)
                 return uid
         except Exception as e:
@@ -430,7 +433,39 @@ class AuthManager:
                 "Вход через сайт: users.get не вернул user_id (%s)",
                 type(e).__name__,
             )
-        return 0
+
+        # Cookie-page fallback: read basic profile fields from vk.ru/audio or vk.ru/feed.
+        try:
+            from . import web_session as web_session_mod
+
+            cs = cookie_session
+            if cs is not None and not hasattr(cs, "has_auth"):
+                cs = None
+            if cs is not None and getattr(cs, "has_auth", False):
+                page_payload = web_session_mod.fetch_profile_from_web_pages(
+                    cs,
+                    timeout=min(8.0, float(self.transport_config.timeout_read_sec or 8.0)),
+                )
+                if page_payload:
+                    profile = profile_from_payload(page_payload)
+                    uid = positive_user_id(profile.user_id)
+                    if uid is not None:
+                        log.info(
+                            "Вход через сайт: user_id дочитан со страницы vk.ru (user_id=%s)",
+                            uid,
+                        )
+                        return uid
+        except Exception as e:
+            log.info(
+                "Вход через сайт: cookie-страница не вернула user_id (%s)",
+                type(e).__name__,
+            )
+        return None
+
+    def save_session(self, session: AuthSession, *, account: str = "default") -> None:
+        """Persist an updated session (e.g. after resolving real positive user_id)."""
+        self.store.save(session, account=account)
+        self._logged_out = False
 
     def save_web_cookie_session(
         self,
@@ -454,18 +489,15 @@ class AuthManager:
                 code=str(getattr(token_result, "code", "") or ""),
                 http_status=getattr(token_result, "http_status", None),
             )
-        try:
-            uid = int(user_id or getattr(token_result, "user_id", 0) or 0)
-        except (TypeError, ValueError):
-            uid = 0
-        if uid <= 0:
+        uid = positive_user_id(user_id) or positive_user_id(getattr(token_result, "user_id", None))
+        if uid is None:
             log.info("Вход через сайт: user_id не пришёл с web_token — дочитываем через users.get")
-            uid = self._resolve_web_user_id(token)
-        log.info("Вход через сайт: сохранение сессии в keyring (user_id=%s)", uid)
+            uid = self._resolve_web_user_id(token, cookie_session)
+        log.info("Вход через сайт: сохранение сессии в keyring (user_id=%s)", uid or "—")
         session = self._build_web_session(cookie_session, token_result, user_id=uid)
         self.store.save(session, account=account)
         self._logged_out = False
-        log.info("Вход через сайт: сессия сохранена в keyring (user_id=%s)", session.user_id)
+        log.info("Вход через сайт: сессия сохранена в keyring (user_id=%s)", session.user_id or "—")
         return session
 
     def login_with_web_cookie_session(
@@ -493,9 +525,13 @@ class AuthManager:
                 http_status=getattr(token_result, "http_status", None),
             )
         profile = self._fetch_profile(str(token))
-        self._check_audio_access(token, profile.user_id)
+        if positive_user_id(profile.user_id) is None:
+            uid = self._resolve_web_user_id(str(token), cookie_session)
+            if uid is not None:
+                profile = replace(profile, user_id=uid)
+        self._check_audio_access(token, positive_user_id(profile.user_id))
         session = self._build_web_session(
-            cookie_session, token_result, user_id=int(profile.user_id)
+            cookie_session, token_result, user_id=positive_user_id(profile.user_id)
         )
         self.store.save(session, account=account)
         self._logged_out = False
@@ -850,12 +886,7 @@ class AuthManager:
         if expires_in > 0:
             expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
-        uid = 0
-        if user_id is not None:
-            try:
-                uid = int(user_id)
-            except Exception:
-                uid = 0
+        uid = positive_user_id(user_id)
         return AuthSession(user_id=uid, access_token=str(token), expires_at=expires_at)
 
     def _fetch_profile(self, token: str) -> UserProfile:
@@ -863,19 +894,28 @@ class AuthManager:
 
         transport = VkTransport(self.transport_config)
         try:
-            payload = fetch_profile_payload(transport, token)
+            payload = fetch_profile_payload(transport, token, user_id=None)
         finally:
             transport.close()
-        return profile_from_payload(payload, fallback_user_id=0)
+        return profile_from_payload(payload, fallback_user_id=None)
 
-    def _check_audio_access(self, token: str, user_id: int) -> None:
+    def _check_audio_access(self, token: str, user_id: int | None) -> None:
         """Verify the token can read VK audio (audio.get, 1 item). Raises VkAuthError."""
         transport = VkTransport(self.transport_config)
+        params: dict[str, Any] = {
+            "access_token": token,
+            "v": "5.199",
+            "count": 1,
+            "offset": 0,
+        }
+        owner_id = positive_user_id(user_id)
+        if owner_id is not None:
+            params["owner_id"] = owner_id
         try:
             payload = transport.request_json(
                 "POST",
                 "https://api.vk.com/method/audio.get",
-                data={"access_token": token, "v": "5.199", "owner_id": int(user_id), "count": 1, "offset": 0},
+                data=params,
             )
         finally:
             transport.close()

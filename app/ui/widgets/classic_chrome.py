@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.player.queue import QueueItem
+from app.vk_client.models import positive_user_id
 from app.ui.theme import (
     PALETTE,
     ElidedLabel,
@@ -576,7 +577,11 @@ class ClassicSidebar(QWidget):
         dpr = self._avatar_dpr()
         if self._profile_photo_url and self._cover_cache is not None:
             try:
-                uid = int(getattr(self._profile, "user_id", 0) or 0) if self._profile is not None else 0
+                uid = (
+                    positive_user_id(getattr(self._profile, "user_id", None))
+                    if self._profile is not None
+                    else None
+                )
                 source = None
                 cached_fn = getattr(self._cover_cache, "cached_pixmap", None)
                 if callable(cached_fn):
@@ -616,12 +621,15 @@ class ClassicSidebar(QWidget):
             self._profile_handle = t("classic.guest_handle")
             self._profile_photo_url = ""
         else:
-            uid = int(getattr(profile, "user_id", 0) or 0)
-            name = str(getattr(profile, "display_name", "") or f"id{uid}")
+            uid = positive_user_id(getattr(profile, "user_id", None))
+            name = str(getattr(profile, "display_name", "") or ("VK" if uid is None else f"id{uid}"))
             domain = str(getattr(profile, "domain", None) or getattr(profile, "screen_name", None) or "").strip()
             # If only numeric id is known, never show the stale guest stub.
             self._profile_name = name
-            self._profile_handle = f"@{domain}" if domain else f"id{uid}"
+            if domain:
+                self._profile_handle = f"@{domain}"
+            else:
+                self._profile_handle = f"id{uid}" if uid is not None else ""
             self._profile_photo_url = str(getattr(profile, "photo_url", "") or "")
         self.name_label.setText(self._profile_name)
         self.handle_label.setText(self._profile_handle)

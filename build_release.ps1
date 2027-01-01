@@ -78,7 +78,8 @@ $required = @(
     (Join-Path $unpacked "_internal\assets\app_icon.ico"),
     (Join-Path $unpacked "_internal\assets\app_icon.png"),
     (Join-Path $unpacked "_internal\ffmpeg.exe"),
-    (Join-Path $unpacked "_internal\libmpv-2.dll")
+    (Join-Path $unpacked "_internal\libmpv-2.dll"),
+    (Join-Path $unpacked "_internal\certifi\cacert.pem")
 )
 if (-not (Test-Path (Join-Path $unpacked "_internal\libmpv-2.dll"))) {
     $required += (Join-Path $unpacked "_internal\mpv-2.dll")

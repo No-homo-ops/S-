@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
+import sys
 import threading
+from pathlib import Path
 from typing import Mapping
 
 import httpx
@@ -24,6 +27,30 @@ DEFAULT_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
 
 _lock = threading.Lock()
 _shared_client: httpx.Client | None = None
+
+
+def ca_bundle_path() -> str | bool:
+    """Explicit CA bundle (certifi) for frozen/clean Windows builds; True = system default."""
+    try:
+        import certifi
+
+        path = certifi.where()
+        if path and Path(path).is_file():
+            return str(path)
+    except Exception:
+        pass
+    try:
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bundled = Path(meipass) / "certifi" / "cacert.pem"
+            if bundled.is_file():
+                return str(bundled)
+        local = Path(__file__).resolve().parents[1] / "certifi" / "cacert.pem"
+        if local.is_file():
+            return str(local)
+    except Exception:
+        pass
+    return True
 
 
 def _limits() -> httpx.Limits:
@@ -44,6 +71,7 @@ def shared_http_client() -> httpx.Client:
                 limits=_limits(),
                 headers={"User-Agent": DEFAULT_USER_AGENT},
                 follow_redirects=True,
+                verify=ca_bundle_path(),
             )
         return _shared_client
 
@@ -62,6 +90,7 @@ def new_pooled_client(
         headers=dict(headers or {}),
         proxy=proxy,
         follow_redirects=follow_redirects,
+        verify=ca_bundle_path(),
     )
 
 

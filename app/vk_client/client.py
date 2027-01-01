@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any, Callable
 
 from .auth import AuthManager, redact_auth_secrets
@@ -23,6 +24,7 @@ from .models import (
     StreamMixResult,
     Track,
     UserProfile,
+    positive_user_id,
 )
 from .parsers import parse_lyrics, parse_playlists, parse_tracks
 from .transport import TransportConfig, VkTransport, fetch_profile_payload, profile_from_payload
@@ -190,19 +192,90 @@ class VKClient:
             raise VkPermissionError(code=code, message=message, method=method, request_params=req)
         raise VkApiError(code=code, message=message, method=method, request_params=req)
 
-    def get_profile(self, *, captcha: CaptchaSolution | None = None) -> UserProfile:
+    def _profile_from_cookie_pages(self) -> UserProfile | None:
+        """Fallback profile from vk.ru/audio or vk.ru/feed using saved cookie session."""
+        session = self._session
+        cookies = tuple(getattr(session, "web_cookies", ()) or ())
+        if not cookies:
+            return None
+        try:
+            from . import web_session as web_session_mod
+
+            cookie_session = web_session_mod.make_session_from_stored_cookies(
+                str(getattr(session, "browser", "") or "chrome"),
+                cookies,
+                user_agent=getattr(session, "user_agent", None),
+            )
+            if cookie_session is None or not cookie_session.has_auth:
+                return None
+            timeout_sec = 8.0
+            try:
+                cfg_timeout = getattr(self._transport_config, "timeout_read_sec", None)
+                if cfg_timeout:
+                    timeout_sec = min(8.0, max(3.0, float(cfg_timeout)))
+            except Exception:
+                timeout_sec = 8.0
+            payload = web_session_mod.fetch_profile_from_web_pages(
+                cookie_session, timeout=timeout_sec
+            )
+            if not payload:
+                return None
+            profile = profile_from_payload(payload)
+            if positive_user_id(profile.user_id) is None:
+                return None
+            log.info(
+                "VK profile: получен cookie-page fallback (user_id=%s, name=%s)",
+                profile.user_id,
+                bool(profile.first_name or profile.last_name),
+            )
+            return profile
+        except Exception as e:
+            log.info("VK profile: cookie-page fallback не удался (%s)", type(e).__name__)
+            return None
+
+    def _accept_profile(self, profile: UserProfile) -> UserProfile:
+        uid = positive_user_id(profile.user_id)
+        if uid is None:
+            raise VkClientError("empty_response")
+        if profile.user_id != uid:
+            profile = replace(profile, user_id=uid)
+        previous_uid = positive_user_id(self._session.user_id)
+        if previous_uid != uid:
+            self._session = replace(self._session, user_id=uid)
+            auth = self._auth
+            if auth is not None:
+                try:
+                    saver = getattr(auth, "save_session", None)
+                    if callable(saver):
+                        saver(self._session)
+                    else:
+                        auth.store.save(self._session)
+                    log.info("VK profile: реальный user_id=%s сохранён в keyring", uid)
+                except Exception as e:
+                    log.warning(
+                        "VK profile: не удалось обновить user_id в keyring (%s)",
+                        type(e).__name__,
+                    )
+        return profile
+
+    def get_current_profile(self, *, captcha: CaptchaSolution | None = None) -> UserProfile:
         refreshed = False
         while True:
             session = self._session
+            uid = positive_user_id(session.user_id)
             try:
                 payload = fetch_profile_payload(
                     self._transport,
                     session.access_token,
-                    user_id=int(session.user_id or 0),
+                    user_id=uid,
                     captcha_sid=(captcha.sid if captcha is not None else None),
                     captcha_key=(captcha.key if captcha is not None else None),
                     preferred_domain=getattr(session, "api_domain", None),
                 )
+                profile = profile_from_payload(payload, fallback_user_id=uid)
+                if positive_user_id(profile.user_id) is None:
+                    raise VkClientError("empty_response")
+                return self._accept_profile(profile)
             except VkAuthError as exc:
                 if (
                     getattr(exc, "code", 0) == 5
@@ -217,10 +290,31 @@ class VKClient:
                     except Exception:
                         pass
                 raise
-            return profile_from_payload(payload, fallback_user_id=int(session.user_id or 0))
+            except Exception:
+                # Network/API/empty-response failure: try authorized cookie pages.
+                cookie_profile = self._profile_from_cookie_pages()
+                if cookie_profile is not None:
+                    return self._accept_profile(cookie_profile)
+                raise
+
+    def get_profile(self, *, captcha: CaptchaSolution | None = None) -> UserProfile:
+        return self.get_current_profile(captcha=captcha)
+
+    def ensure_user_id(self) -> int | None:
+        """Resolve and persist a real positive user_id when the session still has none."""
+        uid = positive_user_id(self._session.user_id)
+        if uid is not None:
+            return uid
+        self.get_current_profile()
+        return positive_user_id(self._session.user_id)
 
     def get_my_audios(self, *, offset: int = 0, count: int = 100, captcha: CaptchaSolution | None = None) -> list[Track]:
-        return self.get_audios(owner_id=self._session.user_id, offset=offset, count=count, captcha=captcha)
+        uid = positive_user_id(self._session.user_id)
+        if uid is None:
+            uid = self.ensure_user_id()
+        if uid is None:
+            return []
+        return self.get_audios(owner_id=uid, offset=offset, count=count, captcha=captcha)
 
     def get_audios(
         self,
@@ -285,7 +379,14 @@ class VKClient:
         reached or an empty page arrives. Duplicate (owner_id, playlist_id)
         entries are dropped keeping the first occurrence; no sorting/shuffling.
         """
-        owner = int(owner_id if owner_id is not None else self._session.user_id)
+        if owner_id is not None:
+            owner = positive_user_id(owner_id)
+        else:
+            owner = positive_user_id(self._session.user_id)
+            if owner is None:
+                owner = self.ensure_user_id()
+        if owner is None:
+            return []
         page_size = max(1, int(count))
         offset_current = max(0, int(offset))
         loaded: list[Playlist] = []

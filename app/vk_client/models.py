@@ -2,7 +2,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
+
+
+def positive_user_id(value: Any) -> int | None:
+    """Return a positive integer user_id or None; never 0/negative/bool."""
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        try:
+            as_float = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not as_float.is_integer():
+            return None
+        number = int(as_float)
+    return number if number > 0 else None
 
 
 @dataclass(slots=True, frozen=True)
@@ -17,8 +37,8 @@ class WebCookie:
 
 @dataclass(slots=True, frozen=True)
 class AuthSession:
-    user_id: int
-    access_token: str = field(repr=False, compare=False)
+    user_id: int | None = None
+    access_token: str = field(default="", repr=False, compare=False)
     expires_at: datetime | None = None
     scopes: tuple[str, ...] = ()
     # True when the session was imported from the browser's vk.ru / vk.com cookies.
@@ -46,7 +66,7 @@ class AuthSession:
 
 @dataclass(slots=True, frozen=True)
 class UserProfile:
-    user_id: int
+    user_id: int | None = None
     first_name: str = ""
     last_name: str = ""
     domain: str | None = None
@@ -56,7 +76,11 @@ class UserProfile:
 
     @property
     def display_name(self) -> str:
-        return f"{self.first_name} {self.last_name}".strip() or f"id{self.user_id}"
+        full_name = f"{self.first_name} {self.last_name}".strip()
+        if full_name:
+            return full_name
+        uid = positive_user_id(self.user_id)
+        return f"id{uid}" if uid is not None else "VK"
 
 
 @dataclass(slots=True)
