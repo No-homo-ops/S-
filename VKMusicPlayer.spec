@@ -1,10 +1,22 @@
-# -*- mode: python ; coding: utf-8 -*-
+﻿# -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for Sквиртл (VKMusicDesktop) -- onedir/windowed build."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve()
 BIN_DIR = ROOT / "resources" / "bin"
+
+# Single source of truth: app/version.py (also used by build_release.ps1/installer).
+_version_file = ROOT / "app" / "version.py"
+_version_match = re.search(
+    r'APP_VERSION\s*=\s*["\']([^"\']+)["\']',
+    _version_file.read_text(encoding="utf-8-sig"),
+)
+if not _version_match:
+    raise SystemExit(f"APP_VERSION not found in {_version_file}")
+APP_VERSION = _version_match.group(1)
+print(f"[spec] VKMusicDesktop version: {APP_VERSION}")
 
 datas = [
     (str(ROOT / "assets" / "app_icon.ico"), "assets"),

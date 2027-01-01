@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import random
 import time
@@ -221,7 +222,7 @@ class MainWindow(QMainWindow):
         self._playlist_preview_req = 0
         self._playlist_owner_req = 0
         self._playlist_library_busy = False
-        # «Войти через сайт»: only a temporary Chrome/Edge window via DevTools state.
+        # «Войти через сайт»: persistent auth_profile window via DevTools state.
         self._browser_generation = 0
         self._browser_login_busy = False
         self._browser_login_timeout_sec = 180.0
@@ -235,7 +236,10 @@ class MainWindow(QMainWindow):
         self._login_req_id = 0
         self._pending_login_raw = ""
         self._pending_captcha_sid = ""
-        self.browser_auth_result.connect(self._on_browser_auth_result)
+        self.browser_auth_result.connect(
+            self._on_browser_auth_result,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self._mix_variant = 0
         self._mix_seen_ids: set[str] = set()
 
@@ -2203,7 +2207,7 @@ class MainWindow(QMainWindow):
         control: FallbackControl,
         timeout_sec: float,
     ) -> None:
-        """Worker: launch one temp Chrome/Edge window and complete VK login via DevTools."""
+        """Worker: launch one profile Chrome/Edge window and complete VK login via DevTools."""
 
         def emit(event: dict) -> None:
             try:
@@ -2214,34 +2218,77 @@ class MainWindow(QMainWindow):
 
         final_result: dict[str, Any] | None = None
         session_obj: TemporaryChromiumSession | None = None
+        browser_closed = False
+
+        def close_auth_browser(reason: str = "finally") -> None:
+            """Close only this login browser process; auth_profile stays on disk."""
+            nonlocal browser_closed
+            if browser_closed:
+                return
+            browser_closed = True
+            if session_obj is None:
+                return
+            log.info("Вход через сайт: закрытие окна браузера (%s)", reason)
+            try:
+                control.detach()
+            except Exception:
+                pass
+            try:
+                session_obj.close()
+            except Exception as e:
+                log.warning(
+                    "Вход через сайт: ошибка закрытия окна браузера (%s)",
+                    type(e).__name__,
+                )
+
         try:
+            profile_dir = self.auth.auth_profile_dir
+            profile_existing = profile_dir.is_dir()
+            profile_label = f"профиль: {profile_dir} · existing={str(profile_existing)}"
+            log.info(
+                "Вход через сайт: auth_profile=%s existing=%s",
+                profile_dir,
+                profile_existing,
+            )
             found = find_installed_chromium_browser(None)
             if found is None:
-                diag = "Chrome/Edge не найден в стандартных путях Windows"
+                diag = f"Chrome/Edge не найден в стандартных путях Windows · {profile_label}"
                 emit({"stage": "browser_event", "diag": diag})
                 final_result = {"stage": "browser_login", "status": "unavailable", "diag": diag}
             else:
                 bname, exe = found
                 label = browser_display_name(bname)
-                session_obj = TemporaryChromiumSession(bname, exe, start_url="https://vk.ru")
+                session_kwargs: dict[str, Any] = {"start_url": "https://vk.ru"}
+                try:
+                    if "profile_dir" in inspect.signature(TemporaryChromiumSession).parameters:
+                        session_kwargs["profile_dir"] = profile_dir
+                except (TypeError, ValueError):
+                    pass
+                session_obj = TemporaryChromiumSession(bname, exe, **session_kwargs)
                 if not control.cancelled:
                     control.attach(session_obj)
                     try:
                         session_obj.start()
                     except Exception as e:
-                        diag = f"Временное окно {label}: не удалось запустить ({type(e).__name__})"
+                        diag = f"Временное окно {label}: не удалось запустить ({type(e).__name__}) · {profile_label}"
                         emit({"stage": "browser_event", "diag": diag})
                         final_result = {"stage": "browser_login", "status": "error", "diag": diag}
                     else:
                         diag_started = (
-                            f"Временное окно: {label} · порт {session_obj.port} · ожидание входа на vk.ru"
+                            f"Временное окно: {label} · порт {session_obj.port} · {profile_label} · ожидание входа на vk.ru"
                         )
                         emit({"stage": "browser_event", "diag": diag_started})
                         deadline = time.monotonic() + float(timeout_sec)
-                        last_bad_fp: str | None = None
+                        exchange_fp = ""
+                        exchange_attempts = 0
                         last_cookie_diag = ""
                         last_token_diag = ""
-                        while not control.cancelled and time.monotonic() < deadline:
+                        while (
+                            not control.cancelled
+                            and not browser_closed
+                            and not getattr(session_obj, "_auth_completed", False)
+                            and time.monotonic() < deadline
+                        ):
                             window_open = getattr(session_obj, "is_window_open", None)
                             if callable(window_open) and not window_open():
                                 final_result = {
@@ -2267,7 +2314,11 @@ class MainWindow(QMainWindow):
                                         "diag": f"{cookie_diag} · получаем веб-токен…",
                                     })
                                 fingerprint = str(cookie_session.fingerprint or "")
-                                if fingerprint != last_bad_fp:
+                                if fingerprint != exchange_fp:
+                                    exchange_fp = fingerprint
+                                    exchange_attempts = 0
+                                if exchange_attempts < 3:
+                                    exchange_attempts += 1
                                     # Primary: exchange inside the authorized Chrome tab via CDP.
                                     cdp_res = request_web_token_via_devtools(
                                         session_obj,
@@ -2283,38 +2334,101 @@ class MainWindow(QMainWindow):
                                         )
                                         if getattr(http_res, "token", None):
                                             token_res = http_res
-                                        elif http_res.code != "network_error" or not cdp_res.http_status:
-                                            token_res = http_res
+                                        else:
+                                            # If httpx got HTML/parse_error/redirect (often on vk.com),
+                                            # immediately retry inside the authorized DevTools tab and
+                                            # then on the already authorized https://vk.ru/audio page.
+                                            needs_tab_retry = bool(
+                                                http_res.code in ("parse_error", "redirect")
+                                                or int(http_res.http_status or 0) == 200
+                                                or "vk.com" in str(http_res.endpoint or "").lower()
+                                            )
+                                            if needs_tab_retry:
+                                                log.info(
+                                                    "Вход через сайт: httpx web_token без токена (code=%s), "
+                                                    "повторяем обмен через CDP и страницу /audio",
+                                                    http_res.code or "parse_error",
+                                                )
+                                                retry_cdp = request_web_token_via_devtools(
+                                                    session_obj,
+                                                    timeout=self.auth.transport_config.timeout_read_sec,
+                                                )
+                                                if getattr(retry_cdp, "token", None):
+                                                    token_res = retry_cdp
+                                                elif retry_cdp.code != "network_error" or not cdp_res.http_status:
+                                                    token_res = retry_cdp
+                                                else:
+                                                    token_res = http_res
+                                            elif http_res.code != "network_error" or not cdp_res.http_status:
+                                                token_res = http_res
                                     last_token_diag = token_res.summary_line()
                                     if getattr(token_res, "token", None):
                                         try:
-                                            session, profile = self.auth.login_with_web_cookie_session(
+                                            setattr(session_obj, "_auth_completed", True)
+                                        except Exception:
+                                            pass
+                                        uid = int(getattr(token_res, "user_id", 0) or 0)
+                                        log.info(
+                                            "Вход через сайт: web_token ok — сохранение в keyring (user_id=%s)",
+                                            uid or "—",
+                                        )
+                                        try:
+                                            session = self.auth.save_web_cookie_session(
                                                 cookie_session,
                                                 token_result=token_res,
                                             )
-                                        except Exception:
-                                            last_bad_fp = fingerprint
-                                            emit({
-                                                "stage": "browser_event",
-                                                "diag": f"{cookie_diag} · {last_token_diag}",
-                                            })
+                                        except Exception as e:
+                                            log.warning(
+                                                "Вход через сайт: ошибка сохранения сессии в keyring (%s)",
+                                                browser_friendly_error(e),
+                                            )
+                                            close_auth_browser("keyring_save_failed")
+                                            final_result = {
+                                                "stage": "browser_login",
+                                                "status": "error",
+                                                "diag": f"{cookie_diag} · {last_token_diag} · не удалось сохранить сессию",
+                                            }
+                                            break
                                         else:
+                                            log.info(
+                                                "Вход через сайт: web_token ok — сессия сохранена в keyring (user_id=%s)",
+                                                session.user_id,
+                                            )
+                                            # Close the login browser BEFORE any profile/library loading.
+                                            close_auth_browser("web_token_ok")
+                                            log.info(
+                                                "Вход через сайт: web_token ok — окно браузера закрыто, опрос CDP остановлен (user_id=%s)",
+                                                session.user_id,
+                                            )
                                             final_result = {
                                                 "stage": "browser_login",
                                                 "status": "ok",
                                                 "session": session,
-                                                "profile": profile,
+                                                "profile": None,
                                                 "browser": f"{bname}_devtools",
-                                                "diag": f"{cookie_diag} · {last_token_diag}",
+                                                "diag": f"{cookie_diag} · {last_token_diag} · {profile_label}",
                                             }
                                             break
                                     else:
-                                        if token_res.code != "network_error":
-                                            last_bad_fp = fingerprint
                                         emit({
                                             "stage": "browser_event",
                                             "diag": f"{cookie_diag} · {last_token_diag}",
                                         })
+                                        if exchange_attempts >= 3:
+                                            log.warning(
+                                                "Вход через сайт: токен не получен после %s попыток (код=%s)",
+                                                exchange_attempts,
+                                                token_res.code or "unknown",
+                                            )
+                                            final_result = {
+                                                "stage": "browser_login",
+                                                "status": "token_failed",
+                                                "diag": (
+                                                    f"{cookie_diag} · {last_token_diag} · "
+                                                    "не удалось получить токен после 3 попыток"
+                                                ),
+                                            }
+                                            break
                             else:
                                 window_open = getattr(session_obj, "is_window_open", None)
                                 if callable(window_open) and not window_open():
@@ -2339,17 +2453,18 @@ class MainWindow(QMainWindow):
                 "diag": f"Ошибка временного окна входа ({type(e).__name__})",
             }
         finally:
-            if session_obj is not None:
-                try:
-                    control.detach()
-                except Exception:
-                    pass
-                try:
-                    session_obj.close()
-                except Exception:
-                    pass
-        # Emit the final result only after the temporary browser is closed and the profile removed.
+            # Always close this login process (soft CDP Browser.close -> taskkill tree);
+            # never delete auth_profile here.
+            close_auth_browser("finally")
+        # Emit the final result only after the login browser is closed; auth_profile stays on disk.
         if final_result is not None and not control.cancelled:
+            if str(final_result.get("status") or "") == "ok":
+                session_ok = final_result.get("session")
+                uid_ok = int(getattr(session_ok, "user_id", 0) or 0)
+                log.info(
+                    "Вход через сайт: web_token ok — emit сигнала завершения входа (user_id=%s)",
+                    uid_ok,
+                )
             emit(final_result)
 
     def _on_browser_auth_result(self, gen: int, result: object) -> None:
@@ -2390,6 +2505,12 @@ class MainWindow(QMainWindow):
                 "error",
                 "Не найден установленный Chrome или Edge в стандартных путях Windows. "
                 "Установите Chrome/Edge или вставьте токен вручную в поле ниже.",
+            )
+        elif status == "token_failed":
+            self.settings_view.set_auth_status(
+                "error",
+                "Не удалось получить токен VK после 3 попыток. Проверьте, что вход на vk.ru выполнен, "
+                "и попробуйте ещё раз или вставьте токен вручную.",
             )
         else:
             self.settings_view.set_auth_status(
@@ -2435,8 +2556,20 @@ class MainWindow(QMainWindow):
             self._on_settings_login_error(e, token="")
             return
         token_value = str(getattr(session, "access_token", "") or "")
-        log.info("Вход через сайт выполнен через временное окно браузера (%s)", result.get("browser") or "browser")
+        uid = int(getattr(session, "user_id", 0) or 0)
+        log.info(
+            "Вход через сайт: emit завершения входа получен в GUI-потоке (user_id=%s)",
+            uid,
+        )
+        log.info(
+            "Вход через сайт: обновление vk_client и вызов обновления карточки «Аккаунт VK» / Meridus beta (user_id=%s)",
+            uid,
+        )
         self._finish_settings_login(client, profile, token=token_value)
+        log.info(
+            "Вход через сайт: карточка «Аккаунт VK» и левый сайдбар Meridus beta обновлены (user_id=%s)",
+            uid,
+        )
 
     def _start_settings_login(self, raw_text: str) -> None:
         raw = (raw_text or "").strip()
@@ -2677,6 +2810,13 @@ class MainWindow(QMainWindow):
 
     def set_vk_client(self, client: VKClient | None, *, refresh_profile: bool = True) -> None:
         self.vk_client = client
+        if client is not None:
+            setter = getattr(client, "set_auth_manager", None)
+            if callable(setter):
+                try:
+                    setter(self.auth)
+                except Exception:
+                    pass
         # Account/cache generation changed: force fresh local-first snapshot + remote refresh.
         self._my_music_remote_ts = None
         self._my_music_remote_applied_at = 0.0

@@ -178,7 +178,7 @@ def main() -> int:
         auto_cache=bool(getattr(config, "auto_cache_enabled", True)),
     )
 
-    auth = AuthManager()
+    auth = AuthManager(data_dir=data_dir)
     library_service = LibraryService(tracks_repo=tracks_repo, playlists_repo=playlists_repo)
 
     window = MainWindow(
@@ -291,7 +291,10 @@ def main() -> int:
 
     playback.set_volume(config.volume)
 
+    start_in_tray = AUTOSTART_FLAG in sys.argv[1:]
+    auth.autostart_mode = bool(start_in_tray)
     # Restore VK session from keyring BEFORE starting profile/library background jobs.
+    # restore_session() silently refreshes a web session that expires within 5 minutes.
     try:
         session = auth.restore_session()
         if session is not None:
@@ -305,7 +308,6 @@ def main() -> int:
     window.reload_library()
     playback.restore_state_async()
 
-    start_in_tray = AUTOSTART_FLAG in sys.argv[1:]
     shown_once = False
     if start_in_tray:
         # --autostart: never show the main window; only the tray icon is shown.
@@ -319,6 +321,13 @@ def main() -> int:
         shown_once = True
     exit_code = app.exec()
 
+    try:
+        # Close any auth_profile browser process, keeping the persistent profile.
+        from app.vk_client.web_session import close_auth_profile_browsers
+
+        close_auth_profile_browsers()
+    except Exception:
+        pass
     try:
         # Let short background DB/HTTP tasks finish before closing SQLite.
         pool.waitForDone(1500)

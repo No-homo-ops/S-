@@ -63,18 +63,25 @@ class VKClient:
         *,
         transport: VkTransport | None = None,
         transport_config: TransportConfig | None = None,
+        auth: AuthManager | None = None,
         on_session_invalid: Callable[[VkAuthError], None] | None = None,
         api_version: str = "5.199",
     ) -> None:
         self._session = session
         if transport_config is None and getattr(session, "user_agent", None):
             transport_config = TransportConfig(user_agent=str(session.user_agent))
+        self._transport_config = transport_config
         self._transport = transport or VkTransport(transport_config)
         self._owns_transport = transport is None
+        self._auth = auth
         self._on_session_invalid = on_session_invalid
         self._api_version = api_version
         self._stream_mix_state: dict[str, Any] | None = None
         self._owner_info_cache: dict[int, dict[str, Any]] = {}
+
+    def set_auth_manager(self, auth: AuthManager | None) -> None:
+        """Attach the shared AuthManager used for silent token refresh on error_code 5."""
+        self._auth = auth
 
     @classmethod
     def from_stored_session(cls, *, account: str = "default", auth: AuthManager | None = None,
@@ -83,7 +90,12 @@ class VKClient:
         session = auth.restore_session(account=account)
         if not session:
             raise VkAuthError(code=5, message="Нет сохранённой VK-сессии", method="restore_session")
-        return cls(session, transport_config=transport_config)
+        return cls(
+            session,
+            transport_config=transport_config,
+            auth=auth,
+            on_session_invalid=None,
+        )
 
     @property
     def session(self) -> AuthSession:
@@ -99,21 +111,49 @@ class VKClient:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def _call(self, method: str, params: dict[str, Any], *, captcha: CaptchaSolution | None = None) -> Any:
-        data: dict[str, Any] = {
-            "access_token": self._session.access_token,
-            "v": self._api_version,
-            **params,
-        }
-        if captcha is not None:
-            data["captcha_sid"] = captcha.sid
-            data["captcha_key"] = captcha.key
+    def _refresh_session_once(self, failed_session: AuthSession, *, method: str = "") -> bool:
+        auth = self._auth
+        if auth is None or not bool(getattr(failed_session, "web_session", False)):
+            return False
+        try:
+            refreshed = auth.refresh_session(failed_session)
+        except Exception as e:
+            log.info(
+                "VK token refresh failed before retry (%s): %s",
+                method or "api",
+                type(e).__name__,
+            )
+            return False
+        if refreshed is None:
+            return False
+        if str(getattr(refreshed, "access_token", "") or "") == str(
+            getattr(failed_session, "access_token", "") or ""
+        ):
+            return False
+        self._session = refreshed
+        return True
 
-        payload = self._transport.request_json("POST", self.API_BASE + method, data=data)
-        if "error" in payload:
-            err = payload.get("error") or {}
-            self._raise_api_error(method, err)
-        return payload.get("response")
+    def _call(self, method: str, params: dict[str, Any], *, captcha: CaptchaSolution | None = None) -> Any:
+        refreshed = False
+        while True:
+            data: dict[str, Any] = {
+                "access_token": self._session.access_token,
+                "v": self._api_version,
+                **params,
+            }
+            if captcha is not None:
+                data["captcha_sid"] = captcha.sid
+                data["captcha_key"] = captcha.key
+
+            payload = self._transport.request_json("POST", self.API_BASE + method, data=data)
+            if "error" in payload:
+                err = payload.get("error") or {}
+                code = int(err.get("error_code") or 0)
+                if code == 5 and not refreshed and self._refresh_session_once(self._session, method=method):
+                    refreshed = True
+                    continue
+                self._raise_api_error(method, err)
+            return payload.get("response")
 
     def _raise_api_error(self, method: str, err: dict[str, Any]) -> None:
         code = int(err.get("error_code") or 0)
@@ -151,24 +191,33 @@ class VKClient:
         raise VkApiError(code=code, message=message, method=method, request_params=req)
 
     def get_profile(self, *, captcha: CaptchaSolution | None = None) -> UserProfile:
-        session = self._session
-        try:
-            payload = fetch_profile_payload(
-                self._transport,
-                session.access_token,
-                user_id=int(session.user_id or 0),
-                captcha_sid=(captcha.sid if captcha is not None else None),
-                captcha_key=(captcha.key if captcha is not None else None),
-                preferred_domain=getattr(session, "api_domain", None),
-            )
-        except VkAuthError as exc:
-            if getattr(exc, "code", 0) == 5 and self._on_session_invalid:
-                try:
-                    self._on_session_invalid(exc)
-                except Exception:
-                    pass
-            raise
-        return profile_from_payload(payload, fallback_user_id=int(session.user_id or 0))
+        refreshed = False
+        while True:
+            session = self._session
+            try:
+                payload = fetch_profile_payload(
+                    self._transport,
+                    session.access_token,
+                    user_id=int(session.user_id or 0),
+                    captcha_sid=(captcha.sid if captcha is not None else None),
+                    captcha_key=(captcha.key if captcha is not None else None),
+                    preferred_domain=getattr(session, "api_domain", None),
+                )
+            except VkAuthError as exc:
+                if (
+                    getattr(exc, "code", 0) == 5
+                    and not refreshed
+                    and self._refresh_session_once(session, method="users.get")
+                ):
+                    refreshed = True
+                    continue
+                if getattr(exc, "code", 0) == 5 and self._on_session_invalid:
+                    try:
+                        self._on_session_invalid(exc)
+                    except Exception:
+                        pass
+                raise
+            return profile_from_payload(payload, fallback_user_id=int(session.user_id or 0))
 
     def get_my_audios(self, *, offset: int = 0, count: int = 100, captcha: CaptchaSolution | None = None) -> list[Track]:
         return self.get_audios(owner_id=self._session.user_id, offset=offset, count=count, captcha=captcha)

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urlparse
 
@@ -13,7 +18,7 @@ from .errors import (
     VkNetworkError,
     VkTwoFactorRequired,
 )
-from .models import AuthSession, UserProfile
+from .models import AuthSession, UserProfile, WebCookie
 from .transport import TransportConfig, VkTransport
 
 log = logging.getLogger(__name__)
@@ -110,10 +115,36 @@ class TokenStore(Protocol):
 
 class KeyringTokenStore:
     SERVICE_NAME = "vk-music-player"
+    # Windows Credential Manager has a small per-entry blob limit (~2560 bytes).
+    # The primary record stays short (token + metadata); cookies are base64 JSON
+    # split into small auxiliary records written after the primary token record.
+    COOKIE_CHUNK_INFIX = ".vkaux."
+    COOKIE_CHUNK_CHARS = 700
+    MAX_COOKIE_CHUNKS = 64
+
+    @classmethod
+    def _chunk_account(cls, account: str, index: int) -> str:
+        return f"{account}{cls.COOKIE_CHUNK_INFIX}{index}"
 
     def save(self, session: AuthSession, account: str = "default") -> None:
         import keyring
 
+        stored_cookies: list[dict[str, str]] = []
+        for cookie in (getattr(session, "web_cookies", ()) or ()):
+            if isinstance(cookie, dict):
+                name = str(cookie.get("name") or "")
+                value = str(cookie.get("value") or "")
+                domain = str(cookie.get("domain") or "")
+                path = str(cookie.get("path") or "/") or "/"
+            else:
+                name = str(getattr(cookie, "name", "") or "")
+                value = str(getattr(cookie, "value", "") or "")
+                domain = str(getattr(cookie, "domain", "") or "")
+                path = str(getattr(cookie, "path", "") or "/") or "/"
+            if name and value:
+                stored_cookies.append(
+                    {"name": name, "value": value, "domain": domain, "path": path}
+                )
         payload = {
             "user_id": session.user_id,
             "access_token": session.access_token,
@@ -122,8 +153,53 @@ class KeyringTokenStore:
             "web_session": bool(getattr(session, "web_session", False)),
             "user_agent": getattr(session, "user_agent", None),
             "api_domain": getattr(session, "api_domain", None),
+            "browser": getattr(session, "browser", None),
+            "cookie_chunks": 0,
+            "cookies_encoding": "base64-json",
         }
-        keyring.set_password(self.SERVICE_NAME, account, json.dumps(payload, ensure_ascii=False))
+        # 1) Persist the short primary token/session record FIRST.
+        keyring.set_password(
+            self.SERVICE_NAME,
+            account,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        )
+        if not stored_cookies:
+            return
+        cookies_json = json.dumps(
+            stored_cookies, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        encoded = base64.b64encode(cookies_json).decode("ascii")
+        chunks = [
+            encoded[pos : pos + self.COOKIE_CHUNK_CHARS]
+            for pos in range(0, len(encoded), self.COOKIE_CHUNK_CHARS)
+        ]
+        if len(chunks) > self.MAX_COOKIE_CHUNKS:
+            log.warning(
+                "VK cookie не сохранены в keyring: слишком много чанков (%s)", len(chunks)
+            )
+            return
+        # 2) Write auxiliary cookie chunks, then bump the chunk count in the primary record.
+        try:
+            for index, part in enumerate(chunks):
+                chunk_payload = json.dumps(
+                    {"i": index, "data": part},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                keyring.set_password(
+                    self.SERVICE_NAME,
+                    self._chunk_account(account, index),
+                    chunk_payload,
+                )
+            payload["cookie_chunks"] = len(chunks)
+            keyring.set_password(
+                self.SERVICE_NAME,
+                account,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception:
+            # Token/session primary record is already saved; cookies are optional for login.
+            log.warning("Не удалось сохранить cookie VK в keyring; токен сохранён отдельно")
 
     def load(self, account: str = "default") -> AuthSession | None:
         import keyring
@@ -134,6 +210,51 @@ class KeyringTokenStore:
         try:
             data = json.loads(raw)
             expires_at = datetime.fromisoformat(data["expires_at"]) if data.get("expires_at") else None
+            raw_cookies = data.get("web_cookies") or []
+            try:
+                chunk_count = int(data.get("cookie_chunks") or 0)
+            except (TypeError, ValueError):
+                chunk_count = 0
+            if chunk_count > 0:
+                parts: list[str] = []
+                for index in range(min(chunk_count, self.MAX_COOKIE_CHUNKS)):
+                    chunk_raw = keyring.get_password(
+                        self.SERVICE_NAME, self._chunk_account(account, index)
+                    )
+                    if not chunk_raw:
+                        log.warning("Часть cookie VK в keyring не найдена; продолжаем без cookie")
+                        parts = []
+                        break
+                    chunk_data = json.loads(chunk_raw)
+                    parts.append(str(chunk_data.get("data") or ""))
+                if parts:
+                    try:
+                        decoded = base64.b64decode(
+                            "".join(parts).encode("ascii"), validate=True
+                        ).decode("utf-8")
+                        raw_cookies = json.loads(decoded)
+                    except Exception:
+                        log.warning("Не удалось прочитать cookie VK из keyring")
+                        raw_cookies = []
+                else:
+                    raw_cookies = []
+            web_cookies: list[WebCookie] = []
+            if isinstance(raw_cookies, list):
+                for item in raw_cookies:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "")
+                    value = str(item.get("value") or "")
+                    if not name or not value:
+                        continue
+                    web_cookies.append(
+                        WebCookie(
+                            name=name,
+                            value=value,
+                            domain=str(item.get("domain") or ""),
+                            path=str(item.get("path") or "/") or "/",
+                        )
+                    )
             return AuthSession(
                 user_id=int(data["user_id"]),
                 access_token=str(data["access_token"]),
@@ -142,6 +263,8 @@ class KeyringTokenStore:
                 web_session=bool(data.get("web_session", False)),
                 user_agent=(str(data.get("user_agent")) if data.get("user_agent") else None),
                 api_domain=(str(data.get("api_domain")) if data.get("api_domain") else None),
+                web_cookies=tuple(web_cookies),
+                browser=(str(data.get("browser")) if data.get("browser") else None),
             )
         except Exception:
             log.warning("Не удалось прочитать сохранённую VK-сессию из keyring")
@@ -149,16 +272,62 @@ class KeyringTokenStore:
 
     def delete(self, account: str = "default") -> None:
         import keyring
+
+        has_reader = callable(getattr(keyring, "get_password", None))
         try:
             keyring.delete_password(self.SERVICE_NAME, account)
         except Exception:
             pass
+        # Cookie chunks are small auxiliary records; remove any existing chunk
+        # (including partially written/orphaned ones after a failed save).
+        if not has_reader:
+            return
+        for index in range(self.MAX_COOKIE_CHUNKS):
+            chunk_account = self._chunk_account(account, index)
+            try:
+                if not keyring.get_password(self.SERVICE_NAME, chunk_account):
+                    continue
+            except Exception:
+                continue
+            try:
+                keyring.delete_password(self.SERVICE_NAME, chunk_account)
+            except Exception:
+                pass
 
 
 class AuthManager:
-    def __init__(self, store: TokenStore | None = None, transport_config: TransportConfig | None = None):
+    REFRESH_BEFORE_EXPIRY_SEC = 300.0
+    AUTOSTART_RETRY_ATTEMPTS = 3
+    AUTOSTART_RETRY_DELAY_SEC = 5.0
+    FAILED_REFRESH_TTL_SEC = 30.0
+
+    def __init__(
+        self,
+        store: TokenStore | None = None,
+        transport_config: TransportConfig | None = None,
+        data_dir: Path | str | None = None,
+    ):
         self.store = store or KeyringTokenStore()
         self.transport_config = transport_config or TransportConfig()
+        self.data_dir = Path(data_dir).expanduser().resolve() if data_dir else None
+        self.autostart_mode = False
+        self._refresh_lock = threading.Lock()
+        self._failed_refresh: dict[str, float] = {}
+        self._failed_refresh_codes: dict[str, str] = {}
+        self._logout_epoch = 0
+        self._logged_out = False
+        self.last_refresh_code = ""
+
+    @property
+    def auth_profile_dir(self) -> Path:
+        from . import web_session as web_session_mod
+
+        return web_session_mod.auth_profile_dir(self.data_dir)
+
+    @property
+    def profile_dir(self) -> Path:
+        """Alias for <user_data_dir>\\auth_profile."""
+        return self.auth_profile_dir
 
     def login_with_token(self, token: str, *, account: str = "default") -> AuthSession:
         raw = (token or "").strip().strip('"').strip("'")
@@ -191,6 +360,112 @@ class AuthManager:
             expires_at=(parsed_session.expires_at if parsed_session is not None else None),
         )
         self.store.save(session, account=account)
+        self._logged_out = False
+        return session
+
+    @staticmethod
+    def _build_web_session(
+        cookie_session: Any,
+        token_result: Any,
+        *,
+        user_id: int,
+    ) -> AuthSession:
+        from . import web_session as web_session_mod
+
+        token = str(getattr(token_result, "token", "") or "").strip()
+        if not token:
+            raise web_session_mod.VkWebSessionError(
+                str(getattr(token_result, "message", "") or "Не удалось получить веб-токен VK."),
+                code=str(getattr(token_result, "code", "") or ""),
+                http_status=getattr(token_result, "http_status", None),
+            )
+        cookie_domains = [
+            str(getattr(c, "domain", "") or "").lower()
+            for c in (getattr(cookie_session, "cookies", ()) or ())
+        ]
+        api_domain = "vk.ru" if any(".vk.ru" in d for d in cookie_domains) else None
+        ua = str(getattr(cookie_session, "user_agent", "") or "").strip() or None
+        browser = (
+            str(getattr(cookie_session, "browser", "") or "")
+            .strip()
+            .lower()
+            .replace("_devtools", "")
+            or None
+        )
+        web_cookies: list[WebCookie] = []
+        for cookie in getattr(cookie_session, "cookies", ()) or ():
+            name = str(getattr(cookie, "name", "") or "")
+            value = str(getattr(cookie, "value", "") or "")
+            if not name or not value:
+                continue
+            web_cookies.append(
+                WebCookie(
+                    name=name,
+                    value=value,
+                    domain=str(getattr(cookie, "domain", "") or ""),
+                    path=str(getattr(cookie, "path", "") or "/") or "/",
+                )
+            )
+        return AuthSession(
+            user_id=int(user_id or 0),
+            access_token=token,
+            expires_at=AuthManager._expires_at_from_result(token_result),
+            web_session=True,
+            user_agent=ua,
+            api_domain=api_domain,
+            web_cookies=tuple(web_cookies),
+            browser=browser,
+        )
+
+    def _resolve_web_user_id(self, token: str) -> int:
+        """Read user_id via users.get when web_token/audio page did not include it."""
+        try:
+            profile = self._fetch_profile(str(token))
+            uid = int(getattr(profile, "user_id", 0) or 0)
+            if uid > 0:
+                log.info("Вход через сайт: user_id дочитан через users.get (user_id=%s)", uid)
+                return uid
+        except Exception as e:
+            log.info(
+                "Вход через сайт: users.get не вернул user_id (%s)",
+                type(e).__name__,
+            )
+        return 0
+
+    def save_web_cookie_session(
+        self,
+        cookie_session: Any,
+        *,
+        token_result: Any = None,
+        user_id: int | None = None,
+        account: str = "default",
+    ) -> AuthSession:
+        """Save the web session immediately after web_token (before profile/library loading)."""
+        from . import web_session as web_session_mod
+
+        if token_result is None:
+            token_result = web_session_mod.request_web_token(
+                cookie_session, timeout=self.transport_config.timeout_read_sec
+            )
+        token = str(getattr(token_result, "token", "") or "").strip()
+        if not token:
+            raise web_session_mod.VkWebSessionError(
+                str(getattr(token_result, "message", "") or "Не удалось получить веб-токен VK."),
+                code=str(getattr(token_result, "code", "") or ""),
+                http_status=getattr(token_result, "http_status", None),
+            )
+        try:
+            uid = int(user_id or getattr(token_result, "user_id", 0) or 0)
+        except (TypeError, ValueError):
+            uid = 0
+        if uid <= 0:
+            log.info("Вход через сайт: user_id не пришёл с web_token — дочитываем через users.get")
+            uid = self._resolve_web_user_id(token)
+        log.info("Вход через сайт: сохранение сессии в keyring (user_id=%s)", uid)
+        session = self._build_web_session(cookie_session, token_result, user_id=uid)
+        self.store.save(session, account=account)
+        self._logged_out = False
+        log.info("Вход через сайт: сессия сохранена в keyring (user_id=%s)", session.user_id)
         return session
 
     def login_with_web_cookie_session(
@@ -219,20 +494,11 @@ class AuthManager:
             )
         profile = self._fetch_profile(str(token))
         self._check_audio_access(token, profile.user_id)
-        cookie_domains = [
-            str(getattr(c, "domain", "") or "").lower()
-            for c in (getattr(cookie_session, "cookies", ()) or ())
-        ]
-        api_domain = "vk.ru" if any(".vk.ru" in d for d in cookie_domains) else None
-        ua = str(getattr(cookie_session, "user_agent", "") or "").strip() or None
-        session = AuthSession(
-            user_id=int(profile.user_id),
-            access_token=token,
-            web_session=True,
-            user_agent=ua,
-            api_domain=api_domain,
+        session = self._build_web_session(
+            cookie_session, token_result, user_id=int(profile.user_id)
         )
         self.store.save(session, account=account)
+        self._logged_out = False
         browser = str(getattr(cookie_session, "browser", "") or "browser")
         log.info(
             "Вход через сайт: сессия браузера импортирована (user_id=%s, browser=%s)",
@@ -241,11 +507,308 @@ class AuthManager:
         )
         return session, profile
 
-    def restore_session(self, *, account: str = "default") -> AuthSession | None:
-        return self.store.load(account=account)
+    @staticmethod
+    def _expires_at_from_result(token_result: Any) -> datetime | None:
+        raw_exp = getattr(token_result, "expires_in", None)
+        try:
+            expires_in = int(float(raw_exp)) if raw_exp not in (None, "") else 0
+        except (TypeError, ValueError):
+            expires_in = 0
+        if expires_in > 0:
+            return datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+        return None
+
+    @staticmethod
+    def _expires_within(session: AuthSession | None, seconds: float) -> bool:
+        if session is None or session.expires_at is None:
+            return False
+        expires_at = session.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return expires_at <= datetime.now(timezone.utc) + timedelta(seconds=float(seconds))
+
+    def _has_refresh_source(self, session: AuthSession | None) -> bool:
+        if session is None or not bool(getattr(session, "web_session", False)):
+            return False
+        if getattr(session, "web_cookies", ()):
+            return True
+        try:
+            from . import web_session as web_session_mod
+
+            return web_session_mod.auth_profile_exists(self.data_dir)
+        except Exception:
+            return False
+
+    def needs_refresh(
+        self,
+        session: AuthSession | None,
+        *,
+        before_expiry_sec: float | None = None,
+    ) -> bool:
+        if session is None or not self._has_refresh_source(session):
+            return False
+        threshold = (
+            self.REFRESH_BEFORE_EXPIRY_SEC
+            if before_expiry_sec is None
+            else float(before_expiry_sec)
+        )
+        return self._expires_within(session, threshold)
+
+    def _session_with_refreshed_token(self, session: AuthSession, token_result: Any) -> AuthSession | None:
+        token = str(getattr(token_result, "token", "") or "").strip()
+        if not token:
+            return None
+        try:
+            result_uid = int(getattr(token_result, "user_id", 0) or 0)
+        except (TypeError, ValueError):
+            result_uid = 0
+        uid = result_uid or int(getattr(session, "user_id", 0) or 0)
+        return AuthSession(
+            user_id=uid,
+            access_token=token,
+            expires_at=self._expires_at_from_result(token_result),
+            scopes=tuple(getattr(session, "scopes", ()) or ()),
+            web_session=True,
+            user_agent=getattr(session, "user_agent", None),
+            api_domain=getattr(session, "api_domain", None),
+            web_cookies=tuple(getattr(session, "web_cookies", ()) or ()),
+            browser=getattr(session, "browser", None),
+        )
+
+    def _perform_refresh(self, session: AuthSession, *, timeout: float | None = None) -> AuthSession | None:
+        from . import web_session as web_session_mod
+
+        timeout_sec = float(
+            timeout
+            if timeout is not None
+            else (getattr(self.transport_config, "timeout_read_sec", 15.0) or 15.0)
+        )
+        browser = (
+            str(getattr(session, "browser", "") or "")
+            .strip()
+            .lower()
+            .replace("_devtools", "")
+            or None
+        )
+        fast_code = ""
+        cookies = tuple(getattr(session, "web_cookies", ()) or ())
+        if cookies:
+            cookie_session = web_session_mod.make_session_from_stored_cookies(
+                browser or "chrome",
+                cookies,
+                user_agent=getattr(session, "user_agent", None),
+            )
+            if cookie_session is not None and cookie_session.has_auth:
+                try:
+                    result = web_session_mod.refresh_web_token(
+                        cookie_session,
+                        timeout=timeout_sec,
+                    )
+                except Exception as e:
+                    result = web_session_mod.WebTokenResult(
+                        code="network_error",
+                        error_info=type(e).__name__,
+                    )
+                if getattr(result, "token", None):
+                    self.last_refresh_code = "ok"
+                    return self._session_with_refreshed_token(session, result)
+                fast_code = str(getattr(result, "code", "") or "")
+                if fast_code == "network_error":
+                    self.last_refresh_code = "network_error"
+                    return None
+            else:
+                fast_code = "no_cookies"
+        else:
+            fast_code = "no_cookies"
+
+        try:
+            profile_exists = web_session_mod.auth_profile_exists(self.data_dir)
+        except Exception:
+            profile_exists = False
+        if profile_exists:
+            try:
+                profile_result = web_session_mod.refresh_web_token_via_auth_profile(
+                    self.auth_profile_dir,
+                    browser=browser,
+                    timeout=timeout_sec,
+                    launch_timeout=min(20.0, max(8.0, timeout_sec + 5.0)),
+                )
+            except Exception as e:
+                profile_result = web_session_mod.WebTokenResult(
+                    code="browser_error",
+                    error_info=type(e).__name__,
+                )
+            if getattr(profile_result, "token", None):
+                self.last_refresh_code = "ok"
+                return self._session_with_refreshed_token(session, profile_result)
+            profile_code = str(getattr(profile_result, "code", "") or "")
+            self.last_refresh_code = "network_error" if profile_code == "network_error" else (
+                profile_code or fast_code or "refresh_failed"
+            )
+            return None
+        self.last_refresh_code = fast_code or "no_profile"
+        return None
+
+    def refresh_session(
+        self,
+        session: AuthSession | None,
+        *,
+        account: str = "default",
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> AuthSession | None:
+        """Silently refresh a web session via keyring cookies, then headless auth_profile."""
+        if session is None or not bool(getattr(session, "web_session", False)):
+            self.last_refresh_code = "not_web_session"
+            return None
+        if not self._has_refresh_source(session):
+            self.last_refresh_code = "no_profile"
+            return None
+        with self._refresh_lock:
+            epoch = self._logout_epoch
+            current: AuthSession | None = None
+            try:
+                current = self.store.load(account=account)
+            except Exception:
+                current = None
+            if self._logged_out and current is None:
+                self.last_refresh_code = "logged_out"
+                return None
+            if self._logout_epoch != epoch:
+                self.last_refresh_code = "logged_out"
+                return None
+            if current is not None and str(getattr(current, "access_token", "") or "") != str(
+                getattr(session, "access_token", "") or ""
+            ):
+                self.last_refresh_code = "ok"
+                return current
+
+            token_hash = hashlib.sha256(
+                str(getattr(session, "access_token", "") or "").encode("utf-8")
+            ).hexdigest()
+            now = time.monotonic()
+            if not force:
+                failed_at = self._failed_refresh.get(token_hash)
+                if failed_at is not None and (now - failed_at) < self.FAILED_REFRESH_TTL_SEC:
+                    self.last_refresh_code = self._failed_refresh_codes.get(token_hash, "recent_failure")
+                    return None
+
+            try:
+                updated = self._perform_refresh(session, timeout=timeout)
+            except Exception as e:
+                self.last_refresh_code = (
+                    "network_error"
+                    if isinstance(e, (VkNetworkError, TimeoutError, ConnectionError))
+                    else type(e).__name__
+                )
+                updated = None
+            if self._logged_out or self._logout_epoch != epoch:
+                self.last_refresh_code = "logged_out"
+                return None
+            if updated is not None:
+                self._failed_refresh.pop(token_hash, None)
+                self._failed_refresh_codes.pop(token_hash, None)
+                try:
+                    self.store.save(updated, account=account)
+                except Exception:
+                    log.warning("Не удалось сохранить обновлённую VK-сессию в keyring")
+                self.last_refresh_code = "ok"
+                log.info("VK web-сессия продлена в фоне (user_id=%s)", updated.user_id)
+                return updated
+            self._failed_refresh[token_hash] = time.monotonic()
+            self._failed_refresh_codes[token_hash] = self.last_refresh_code or "refresh_failed"
+            log.info(
+                "Тихое продление VK-сессии не удалось (код=%s)",
+                self.last_refresh_code or "refresh_failed",
+            )
+            return None
+
+    def refresh_web_token(
+        self,
+        session: AuthSession | None,
+        *,
+        account: str = "default",
+        force: bool = False,
+        timeout: float | None = None,
+    ) -> AuthSession | None:
+        """Alias for refresh_session(); fast httpx refresh + auth_profile fallback."""
+        return self.refresh_session(session, account=account, force=force, timeout=timeout)
+
+    def _refresh_with_startup_retries(
+        self,
+        session: AuthSession,
+        *,
+        account: str = "default",
+        force: bool = False,
+    ) -> AuthSession | None:
+        attempts = self.AUTOSTART_RETRY_ATTEMPTS if self.autostart_mode else 1
+        for attempt in range(attempts):
+            try:
+                updated = self.refresh_session(
+                    session,
+                    account=account,
+                    force=bool(force or (self.autostart_mode and attempt > 0)),
+                )
+            except Exception as e:
+                self.last_refresh_code = (
+                    "network_error"
+                    if isinstance(e, (VkNetworkError, TimeoutError, ConnectionError))
+                    else type(e).__name__
+                )
+                updated = None
+            if updated is not None:
+                return updated
+            if attempt < attempts - 1 and self.last_refresh_code == "network_error":
+                log.info(
+                    "Сетевая ошибка при тихом продлении VK-сессии (автозапуск): повтор %s/%s через %.0f сек",
+                    attempt + 2,
+                    attempts,
+                    self.AUTOSTART_RETRY_DELAY_SEC,
+                )
+                time.sleep(self.AUTOSTART_RETRY_DELAY_SEC)
+            else:
+                break
+        return None
+
+    def restore_session(
+        self,
+        *,
+        account: str = "default",
+        refresh: bool = True,
+    ) -> AuthSession | None:
+        session = self.store.load(account=account)
+        if session is None:
+            return None
+        if refresh and self.needs_refresh(session):
+            updated = self._refresh_with_startup_retries(session, account=account)
+            if updated is not None:
+                return updated
+        return session
 
     def logout(self, *, account: str = "default") -> None:
-        self.store.delete(account=account)
+        self._logout_epoch += 1
+        self._logged_out = True
+        profile_dir = self.auth_profile_dir
+        web_session_mod = None
+        try:
+            from . import web_session as web_session_mod
+        except Exception:
+            web_session_mod = None
+        if web_session_mod is not None:
+            try:
+                web_session_mod.close_auth_profile_browsers(profile_dir)
+            except Exception:
+                pass
+        try:
+            self.store.delete(account=account)
+        finally:
+            self._failed_refresh.clear()
+            self._failed_refresh_codes.clear()
+            if web_session_mod is not None:
+                try:
+                    web_session_mod.clear_auth_profile(profile_dir)
+                except Exception:
+                    log.warning("Не удалось очистить профиль входа VK")
 
     @staticmethod
     def parse_redirect_url(url: str) -> AuthSession:

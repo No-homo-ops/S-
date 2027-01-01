@@ -57,4 +57,6 @@ vkm_cookie_*/
 vkmusic_*/
 vk_auth_*/
 *.tmp
-/releases
+
+# Installer assets stay local (GitHub branch file limit: 100 MB)
+*.exe

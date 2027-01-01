@@ -11,9 +11,10 @@ Highlights:
   HTTP status and short result codes.
 - Exchanges cookies for a web token via POST login.vk.ru/?act=web_token
   (fallback login.vk.com), extracting data.access_token / data.user_id.
-- Fallback for Chromium App-Bound Encryption: launches Chrome/Edge with a
-  temporary profile + remote debugging port and reads cookies directly via the
-  local DevTools HTTP/WebSocket (Network.getCookies).
+- Fallback for Chromium App-Bound Encryption / silent refresh: launches Chrome/Edge
+  with the persistent <user_data_dir>\auth_profile + remote debugging port and
+  talks to it via local DevTools HTTP/WebSocket (Network.getCookies /
+  Runtime.evaluate / Page.navigate).
 """
 from __future__ import annotations
 
@@ -78,6 +79,30 @@ BROWSER_LABELS = {
     "chromium": "Chromium",
     "vivaldi": "Vivaldi",
 }
+AUTH_PROFILE_DIR_NAME = "auth_profile"
+
+# Only one Chrome/Edge process may use <user_data_dir>\auth_profile at a time.
+_AUTH_PROFILE_BROWSER_LOCK = threading.Lock()
+_ACTIVE_AUTH_SESSIONS_LOCK = threading.Lock()
+_ACTIVE_AUTH_SESSIONS: set[Any] = set()
+
+
+def auth_profile_dir(user_data_dir: str | Path | None = None) -> Path:
+    """Persistent browser profile directory: <user_data_dir>\\auth_profile."""
+    if user_data_dir is not None:
+        base = Path(user_data_dir).expanduser()
+    else:
+        from app.paths import default_data_dir
+
+        base = default_data_dir()
+    return (base / AUTH_PROFILE_DIR_NAME).resolve()
+
+
+def auth_profile_exists(user_data_dir: str | Path | None = None) -> bool:
+    try:
+        return auth_profile_dir(user_data_dir).is_dir()
+    except Exception:
+        return False
 
 _TOKEN_TEXT_PATTERNS = (
     re.compile(r'(?:^|[^A-Za-z0-9_])["\']?access_token["\']?\s*[:=]\s*["\']([^"\'\s<>]{16,})["\']'),
@@ -771,53 +796,151 @@ def _extract_user_id_from_text(text: str) -> int | None:
         return None
 
 
-def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int | None, str]:
-    """Parse VK web_token JSON -> (access_token, user_id, expires_in, error_info)."""
+def _clean_json_control_prefix(text: Any) -> str:
+    """Strip whitespace/BOM and VK anti-XSSI prefixes before json.loads."""
+    raw = str(text or "").lstrip("\ufeff \t\r\n")
+    prefixes = ("<!--", "for(;;);", "while(1);")
+    changed = True
+    while changed:
+        changed = False
+        low = raw[:16].lower()
+        for prefix in prefixes:
+            if low.startswith(prefix):
+                raw = raw[len(prefix):].lstrip("\ufeff \t\r\n")
+                changed = True
+                break
+    return raw
+
+
+def _top_level_json_keys(text: Any) -> list[str]:
+    cleaned = _clean_json_control_prefix(text)
+    if not cleaned.startswith("{"):
+        return []
     try:
-        payload = json.loads((resp_text or "").strip())
+        obj = json.loads(cleaned)
+    except Exception:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    return [str(k)[:64] for k in list(obj.keys())[:24]]
+
+
+def _url_host_path(raw_url: Any) -> str:
+    if raw_url is None:
+        return ""
+    try:
+        if hasattr(raw_url, "host") and hasattr(raw_url, "path"):
+            return f"{getattr(raw_url, 'host', '') or ''}{getattr(raw_url, 'path', '') or ''}"
+        parsed = urlparse(str(raw_url))
+        return f"{parsed.hostname or ''}{parsed.path or ''}"
+    except Exception:
+        return ""
+
+
+def _web_token_safe_diag(
+    body: Any,
+    *,
+    url: Any = None,
+    content_type: Any = "",
+) -> str:
+    """Safe web_token diagnostics: URL host/path, content-type, length, top-level JSON keys only."""
+    keys = _top_level_json_keys(body)
+    where = _url_host_path(url) or "-"
+    ctype = str(content_type or "").strip()[:80] or "-"
+    return f"url={where} content-type={ctype} body_len={len(str(body or ''))} keys={keys}"
+
+
+def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int | None, str]:
+    """Parse VK web_token JSON -> (access_token, user_id, expires_in, error_info).
+
+    Supports anti-XSSI prefixes and both nested data.access_token and flat access_token.
+    """
+    cleaned = _clean_json_control_prefix(resp_text)
+    try:
+        payload = json.loads(cleaned)
     except Exception:
         return None, None, None, "parse_error"
     if not isinstance(payload, dict):
         return None, None, None, "parse_error"
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    if isinstance(payload.get("data"), str):
+
+    candidates: list[dict[str, Any]] = []
+
+    def add_candidate(obj: Any) -> None:
+        if isinstance(obj, dict) and all(obj is not existing for existing in candidates):
+            candidates.append(obj)
+
+    data = payload.get("data")
+    if isinstance(data, dict):
+        add_candidate(data)
+    elif isinstance(data, str):
         try:
-            nested = json.loads(payload["data"])
+            nested = json.loads(_clean_json_control_prefix(data))
             if isinstance(nested, dict):
-                data = nested
+                add_candidate(nested)
         except Exception:
             pass
+    for key in ("response", "result", "payload"):
+        extra = payload.get(key)
+        if isinstance(extra, dict):
+            add_candidate(extra)
+    add_candidate(payload)
+
     token = None
-    if isinstance(data, dict):
-        token = data.get("access_token") or data.get("accessToken") or data.get("token")
-    if not _looks_like_token(token):
+    uid: int | None = None
+    exp: int | None = None
+    for candidate in candidates:
+        if token is None:
+            raw_token = (
+                candidate.get("access_token")
+                or candidate.get("accessToken")
+                or candidate.get("token")
+            )
+            if _looks_like_token(raw_token):
+                token = str(raw_token).strip()
+        if uid is None:
+            raw_uid = (
+                candidate.get("user_id")
+                if candidate.get("user_id") not in (None, "")
+                else candidate.get("uid")
+            )
+            if raw_uid in (None, ""):
+                raw_uid = candidate.get("id")
+            try:
+                uid = int(raw_uid) if raw_uid not in (None, "") else None
+            except (TypeError, ValueError):
+                uid = None
+        if exp is None:
+            raw_exp = (
+                candidate.get("expires_in")
+                if candidate.get("expires_in") is not None
+                else candidate.get("expires")
+            )
+            try:
+                exp = int(float(raw_exp)) if raw_exp not in (None, "") else None
+            except (TypeError, ValueError):
+                exp = None
+
+    if token is None:
         token = _find_token_in_obj(payload)
-    uid = None
-    if isinstance(data, dict):
-        raw_uid = data.get("user_id") or data.get("uid") or data.get("id")
-        try:
-            uid = int(raw_uid) if raw_uid not in (None, "") else None
-        except (TypeError, ValueError):
-            uid = None
-    exp = None
-    if isinstance(data, dict):
-        raw_exp = data.get("expires_in") if data.get("expires_in") is not None else data.get("expires")
-        try:
-            exp = int(float(raw_exp)) if raw_exp not in (None, "") else None
-        except (TypeError, ValueError):
-            exp = None
-    err = ""
-    for key in ("error_info", "error_description", "error_msg", "error", "message", "type"):
-        val = payload.get(key)
-        if val and not isinstance(val, (dict, list)):
-            err = str(val)
-            if str(val).lower() not in ("web_token", "ok", "success"):
-                break
-    if not err and isinstance(data, dict):
-        for key in ("error_info", "error", "message"):
-            val = data.get(key)
+    if uid is None:
+        uid = _extract_user_id_from_text(cleaned)
+
+    def first_error(obj: dict[str, Any]) -> str:
+        for key in ("error_info", "error_description", "error_msg", "error", "message", "type"):
+            val = obj.get(key)
             if val and not isinstance(val, (dict, list)):
-                err = str(val)
+                text_val = str(val)
+                if text_val.lower() not in ("web_token", "ok", "success"):
+                    return text_val
+        return ""
+
+    err = first_error(payload)
+    if not err:
+        for candidate in candidates:
+            if candidate is payload:
+                continue
+            err = first_error(candidate)
+            if err:
                 break
     return (str(token).strip() if _looks_like_token(token) else None), uid, exp, err
 
@@ -828,7 +951,7 @@ def _classify_web_token_failure(body: str, err: str) -> str:
         return "parse_error"
     if any(k in err_low for k in ("unauth", "invalid", "session", "expired", "cookie", "login", "remixsid", "auth")):
         return "remixsid_invalid"
-    if not str(body or "").strip().startswith("{"):
+    if not _clean_json_control_prefix(body).startswith("{"):
         return "parse_error"
     if err_low and err_low not in ("web_token", "ok", "success"):
         return "remixsid_invalid"
@@ -882,6 +1005,7 @@ def request_web_token(
                         "Origin": origin,
                         "Referer": referer,
                         "Accept": "application/json, text/plain, */*",
+                        "Content-Type": "application/x-www-form-urlencoded",
                         "X-Requested-With": "XMLHttpRequest",
                     },
                     follow_redirects=True,
@@ -911,7 +1035,29 @@ def request_web_token(
                     endpoint=url,
                 )
             code = _classify_web_token_failure(body, err)
-            last = WebTokenResult(http_status=status, code=code, endpoint=url, error_info=(err or "")[:80])
+            if status == 200 and not token:
+                ctype = ""
+                try:
+                    headers = getattr(resp, "headers", None)
+                    if headers is not None:
+                        ctype = headers.get("content-type") or headers.get("Content-Type") or ""
+                except Exception:
+                    ctype = ""
+                log.warning(
+                    "web_token: HTTP 200 без access_token (code=%s, %s)",
+                    code,
+                    _web_token_safe_diag(
+                        body,
+                        url=getattr(resp, "url", None),
+                        content_type=ctype,
+                    ),
+                )
+            last = WebTokenResult(
+                http_status=status,
+                code=code,
+                endpoint=url,
+                error_info=(err or ("parse_error" if code == "parse_error" else ""))[:80],
+            )
             if url == primary_url and code == "remixsid_invalid":
                 primary_invalid = last
         # Last-resort HTML check (music page may embed a web token for some accounts).
@@ -927,10 +1073,16 @@ def request_web_token(
             status = int(getattr(resp, "status_code", 0) or 0)
             if status != 200:
                 continue
-            token = _extract_token_from_text(str(getattr(resp, "text", "") or ""))
+            page_text = str(getattr(resp, "text", "") or "")
+            token = _extract_token_from_text(page_text)
             if token:
+                uid = _extract_user_id_from_text(page_text)
                 return WebTokenResult(
-                    token=token, http_status=status, code="ok", endpoint=url,
+                    token=token,
+                    user_id=uid,
+                    http_status=status,
+                    code="ok",
+                    endpoint=url,
                 )
     # Preserve login.vk.ru remixsid_invalid even if the secondary endpoint gave
     # a different error, so the caller can retry inside the Chrome tab via CDP.
@@ -980,7 +1132,32 @@ def request_web_token_via_devtools(
             endpoint=endpoint,
         )
     code = _classify_web_token_failure(body, err)
-    return WebTokenResult(http_status=status, code=code, endpoint=endpoint, error_info=(err or "")[:80])
+    if status == 200:
+        log.warning(
+            "web_token via CDP: HTTP 200 без access_token (code=%s, %s)",
+            code,
+            _web_token_safe_diag(
+                body,
+                url=raw.get("url"),
+                content_type=raw.get("contentType") or raw.get("content_type") or "",
+            ),
+        )
+    return WebTokenResult(
+        http_status=status,
+        code=code,
+        endpoint=endpoint,
+        error_info=(err or ("parse_error" if code == "parse_error" else ""))[:80],
+    )
+
+
+def refresh_web_token(
+    cookie_session: VkWebSessionCookies,
+    *,
+    timeout: float = 15.0,
+    client_factory: Callable[..., httpx.Client] | None = None,
+) -> WebTokenResult:
+    """Fast httpx refresh using cookies saved in keyring (same parser as web login)."""
+    return request_web_token(cookie_session, timeout=timeout, client_factory=client_factory)
 
 
 def fetch_web_access_token(
@@ -1177,8 +1354,12 @@ class _CdpWebSocket:
                 pass
 
 
-class TemporaryChromiumSession:
-    """Chrome/Edge with a temp profile + remote debugging port; cookies via DevTools."""
+class AuthProfileChromiumSession:
+    """Chrome/Edge with the persistent <user_data_dir>\\auth_profile + remote debugging.
+
+    close() only terminates the browser process; the profile directory is kept so
+    the long-lived VK session stays available for silent token refresh.
+    """
 
     def __init__(
         self,
@@ -1187,40 +1368,85 @@ class TemporaryChromiumSession:
         *,
         start_url: str = "https://vk.ru",
         launch_timeout: float = 20.0,
+        profile_dir: Path | str | None = None,
+        headless: bool = False,
+        profile_lock_timeout: float = 5.0,
     ) -> None:
         self.browser = browser
         self.executable = Path(executable)
         self.start_url = start_url
         self.launch_timeout = float(launch_timeout)
+        self.profile_dir = (
+            Path(profile_dir).expanduser().resolve() if profile_dir is not None else auth_profile_dir()
+        )
+        self.headless = bool(headless)
+        self.profile_lock_timeout = max(0.0, float(profile_lock_timeout))
         self.proc: subprocess.Popen | None = None
-        self.profile_dir: Path | None = None
         self.port: int = 0
         self.ws: _CdpWebSocket | None = None
         self.user_agent: str = ""
         self._connected_once = False
         self._closed = False
+        self._profile_lock_held = False
         self._lock = threading.RLock()
+        self._close_guard = threading.Lock()
+        # One top-level navigation per URL for the whole login session.
+        self._navigated_audio_once = False
+        self._navigated_token_once = False
+        self._navigated_urls: set[str] = set()
+        self._auth_completed = False
 
-    def start(self) -> "TemporaryChromiumSession":
+    def _release_profile_lock(self) -> None:
+        if self._profile_lock_held:
+            self._profile_lock_held = False
+            try:
+                _AUTH_PROFILE_BROWSER_LOCK.release()
+            except RuntimeError:
+                pass
+
+    def start(self) -> "AuthProfileChromiumSession":
         with self._lock:
             if self._closed:
                 raise DevToolsError("session cancelled")
             if self.proc is not None:
                 return self
-            self.profile_dir = Path(tempfile.mkdtemp(prefix="vkm_vk_profile_"))
+            profile_existed = self.profile_dir.is_dir()
+            log.info(
+                "Chrome/Edge auth_profile: path=%s existing=%s headless=%s",
+                self.profile_dir,
+                profile_existed,
+                self.headless,
+            )
+            try:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                raise DevToolsError(f"auth profile unavailable: {type(e).__name__}") from e
             self.port = _free_tcp_port()
+            if self.profile_lock_timeout > 0:
+                acquired = _AUTH_PROFILE_BROWSER_LOCK.acquire(timeout=self.profile_lock_timeout)
+            else:
+                acquired = _AUTH_PROFILE_BROWSER_LOCK.acquire(blocking=False)
+            if not acquired:
+                raise DevToolsError("auth profile is busy")
+            self._profile_lock_held = True
             args = [
                 str(self.executable),
                 f"--user-data-dir={self.profile_dir}",
                 f"--remote-debugging-port={self.port}",
-                f"--app={self.start_url}",
+            ]
+            if self.headless:
+                args.extend(["--headless=new", "--disable-gpu"])
+            args.extend([
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--remote-allow-origins=*",
                 "--disable-sync",
                 "--disable-extensions",
                 "--disable-default-apps",
-            ]
+            ])
+            # Normal URL argument (not --app): visible login gets a full browser
+            # window with tabs/address bar and the persistent profile.
+            args.append(self.start_url)
             kwargs: dict[str, Any] = {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
@@ -1232,7 +1458,13 @@ class TemporaryChromiumSession:
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 )
-            self.proc = subprocess.Popen(args, **kwargs)
+            try:
+                self.proc = subprocess.Popen(args, **kwargs)
+            except Exception:
+                self._release_profile_lock()
+                raise
+            with _ACTIVE_AUTH_SESSIONS_LOCK:
+                _ACTIVE_AUTH_SESSIONS.add(self)
         return self
 
     def _debug_targets(self) -> list[dict[str, Any]]:
@@ -1267,7 +1499,7 @@ class TemporaryChromiumSession:
         return self._process_alive()
 
     def is_window_open(self) -> bool:
-        """True while the temp browser process has the VK app page open."""
+        """True while the profile browser process has the VK app page open."""
         if not self._process_alive():
             return False
         with self._lock:
@@ -1381,9 +1613,18 @@ class TemporaryChromiumSession:
         expression = (
             "(() => {"
             " const b = document.body; const d = document.documentElement;"
+            " let storage = '';"
+            " try { for (let i = 0; i < localStorage.length; i++) {"
+            " const k = localStorage.key(i);"
+            " storage += String(k) + '=' + String(localStorage.getItem(k) || '') + '\\n'; } } catch (e) {}"
+            " try { for (let i = 0; i < sessionStorage.length; i++) {"
+            " const k = sessionStorage.key(i);"
+            " storage += String(k) + '=' + String(sessionStorage.getItem(k) || '') + '\\n'; } } catch (e) {}"
+            " let vkState = ''; try { vkState = JSON.stringify(window.vk || null) || ''; } catch (e) {}"
             " return {url: String(location.href || ''), ready: String(document.readyState || ''),"
             " text: b ? String(b.innerText || b.textContent || '') : '',"
-            " html: d ? String(d.innerHTML || '') : ''};"
+            " html: d ? String(d.innerHTML || '') : '',"
+            " storage: storage.slice(0, 200000), vk: vkState.slice(0, 200000)};"
             "})()"
         )
         result = ws.call(
@@ -1397,8 +1638,93 @@ class TemporaryChromiumSession:
         value = inner.get("value") if isinstance(inner, dict) else None
         return value if isinstance(value, dict) else None
 
+    @staticmethod
+    def _snapshot_search_text(snap: dict[str, Any]) -> str:
+        return "\n".join(str(snap.get(key) or "") for key in ("text", "html", "storage", "vk"))
+
+    @staticmethod
+    def _is_audio_page_url(url: str) -> bool:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").rstrip("/").lower()
+        return host in ("vk.ru", "www.vk.ru", "m.vk.ru") and path == "/audio"
+
+    @staticmethod
+    def _is_web_token_url(url: str) -> bool:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+        query = (parsed.query or "").lower()
+        path = (parsed.path or "").lower()
+        return host in ("login.vk.ru", "login.vk.com") and ("web_token" in query or "web_token" in path)
+
+    @classmethod
+    def _same_tab_url(cls, current: str, target: str) -> bool:
+        cur = urlparse(str(current or ""))
+        tgt = urlparse(str(target or ""))
+        if (cur.hostname or "").lower() != (tgt.hostname or "").lower():
+            return False
+        if (cur.path or "/").rstrip("/") != (tgt.path or "/").rstrip("/"):
+            return False
+        if "web_token" in (tgt.query or "").lower():
+            return "web_token" in (cur.query or "").lower()
+        return True
+
+    def _snapshot_token_result(self, snap: dict[str, Any]) -> dict[str, Any] | None:
+        combined = self._snapshot_search_text(snap)
+        if _extract_token_from_text(combined):
+            self._auth_completed = True
+            return {
+                "status": 200,
+                "url": str(snap.get("url") or ""),
+                "text": combined,
+                "contentType": "",
+            }
+        return None
+
     def _navigate_for_token(self, ws: _CdpWebSocket, url: str, *, timeout: float = 4.0) -> dict[str, Any] | None:
-        """Navigate the same tab via Page.navigate and read JSON/config text for access_token."""
+        """Navigate the same tab at most once per URL and read text/HTML/storage/vk state."""
+        pre: dict[str, Any] | None = None
+        try:
+            pre = self._read_page_snapshot(ws, timeout=1.5)
+        except Exception:
+            pre = None
+        if isinstance(pre, dict):
+            found = self._snapshot_token_result(pre)
+            if found is not None:
+                return found
+            current_url = str(pre.get("url") or "")
+            if self._same_tab_url(current_url, url) and str(pre.get("ready") or "") == "complete":
+                if self._is_audio_page_url(url):
+                    self._navigated_audio_once = True
+                if self._is_web_token_url(url):
+                    self._navigated_token_once = True
+                return {
+                    "status": 200,
+                    "url": current_url or url,
+                    "text": self._snapshot_search_text(pre),
+                    "contentType": "",
+                }
+        is_audio = self._is_audio_page_url(url)
+        is_token = self._is_web_token_url(url)
+        if (
+            (is_audio and self._navigated_audio_once)
+            or (is_token and self._navigated_token_once)
+            or url in self._navigated_urls
+        ):
+            # Strictly no repeated Page.navigate for the same URL in one login session.
+            if isinstance(pre, dict):
+                return {
+                    "status": 200,
+                    "url": str(pre.get("url") or url),
+                    "text": self._snapshot_search_text(pre),
+                    "contentType": "",
+                }
+            return None
+        if is_audio:
+            self._navigated_audio_once = True
+        if is_token:
+            self._navigated_token_once = True
+        self._navigated_urls.add(url)
         try:
             ws.call("Page.enable", timeout=2.0)
         except Exception:
@@ -1421,11 +1747,15 @@ class TemporaryChromiumSession:
                 time.sleep(0.25)
                 continue
             last = snap
-            text = str(snap.get("text") or "")
-            html = str(snap.get("html") or "")
-            combined = text if "access_token" in text else (text + "\n" + html)
+            combined = self._snapshot_search_text(snap)
             if _extract_token_from_text(combined):
-                return {"status": 200, "url": str(snap.get("url") or url), "text": combined}
+                self._auth_completed = True
+                return {
+                    "status": 200,
+                    "url": str(snap.get("url") or url),
+                    "text": combined,
+                    "contentType": "",
+                }
             current_url = str(snap.get("url") or "").lower()
             if target_host and target_host in current_url and str(snap.get("ready") or "") == "complete":
                 if complete_since is None:
@@ -1434,44 +1764,29 @@ class TemporaryChromiumSession:
                     break
             time.sleep(0.3)
         if last is not None:
+            ready_complete = str(last.get("ready") or "") == "complete"
             return {
-                "status": 0,
+                "status": 200 if ready_complete else 0,
                 "url": str(last.get("url") or url),
-                "text": str(last.get("text") or ""),
+                "text": self._snapshot_search_text(last),
+                "contentType": "",
             }
         return None
 
-    def fetch_web_token(self, *, timeout: float = 15.0) -> dict[str, Any] | None:
-        """Run fetch(web_token) inside the open tab; fall back to navigating the same tab.
-
-        1) async fetch POST with credentials:include, redirect:follow and URLSearchParams body;
-        2) if the response has no access_token (CORS/HTML), Page.navigate to
-           login.vk.ru/?act=web_token... and read document.body.innerText;
-        3) if still no token, Page.navigate to vk.ru/audio and scan page config/HTML.
-        """
-        with self._lock:
-            if self._closed:
-                return None
-            try:
-                self._ensure_debugger()
-                ws = self.ws
-            except Exception:
-                self.ws = None
-                return None
-        if ws is None:
-            return None
+    def _fetch_web_token_same_origin(self, ws: _CdpWebSocket, *, timeout: float = 15.0) -> dict[str, Any] | None:
+        """Same-origin POST only when the tab is already on login.vk.ru/com (no CORS)."""
         expression = (
             "(async () => {\n"
             "  try {\n"
-            f"    const r = await fetch({json.dumps(DEVTOOLS_WEB_TOKEN_URL)}, {{\n"
+            "    const r = await fetch('/?act=web_token&version=1&app_id=6287487', {\n"
             "      method: 'POST',\n"
             "      credentials: 'include',\n"
             "      redirect: 'follow',\n"
-            "      headers: {'Accept': 'application/json, text/plain, */*', 'Content-Type': 'application/x-www-form-urlencoded'},\n"
-            "      body: new URLSearchParams({version: '1', app_id: '6287487'})\n"
+            "      headers: {'Accept': 'application/json, text/plain, */*', 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest'},\n"
+            "      body: 'version=1&app_id=6287487'\n"
             "    });\n"
             "    const text = await r.text();\n"
-            "    return {status: r.status, url: r.url, text: text};\n"
+            "    return {status: r.status, url: r.url, text: text, contentType: (r.headers && r.headers.get) ? (r.headers.get('content-type') || '') : ''};\n"
             "  } catch (e) {\n"
             "    return {status: 0, url: '', text: String((e && e.message) || e)};\n"
             "  }\n"
@@ -1481,84 +1796,183 @@ class TemporaryChromiumSession:
             value = self._evaluate_async_value(ws, expression, timeout=timeout)
         except Exception:
             return None
-        fetch_result = dict(value) if isinstance(value, dict) else {"status": 0, "url": "", "text": ""}
-        if _extract_token_from_text(str(fetch_result.get("text") or "")):
-            return fetch_result
-        nav_timeout = max(2.0, min(4.0, float(timeout) * 0.3))
-        for nav_url in (DEVTOOLS_WEB_TOKEN_URL, AUDIO_PAGE_URLS[0]):
+        if not isinstance(value, dict):
+            return None
+        return dict(value)
+
+    def fetch_web_token(self, *, timeout: float = 15.0) -> dict[str, Any] | None:
+        """Read/extract web_token without repeatedly reloading the tab.
+
+        1) Scan current page (text/HTML/storage/window.vk) without navigation.
+        2) If the tab is already on login.vk.ru/com, do a same-origin POST (never cross-origin).
+        3) Otherwise navigate to login.vk.ru web_token URL once per session.
+        4) If needed, navigate to https://vk.ru/audio once and scan it without reloading.
+        """
+        with self._lock:
+            if self._closed or self._auth_completed:
+                return None
             try:
-                nav = self._navigate_for_token(ws, nav_url, timeout=nav_timeout)
+                self._ensure_debugger()
+                ws = self.ws
             except Exception:
-                nav = None
-            if nav is not None and _extract_token_from_text(str(nav.get("text") or "")):
-                return {"status": 200, "url": str(nav.get("url") or nav_url), "text": str(nav.get("text") or "")}
-        return fetch_result
+                self.ws = None
+                return None
+        if ws is None:
+            return None
+        pre: dict[str, Any] | None = None
+        same_origin_result: dict[str, Any] | None = None
+        try:
+            pre = self._read_page_snapshot(ws, timeout=2.0)
+        except Exception:
+            pre = None
+        if isinstance(pre, dict):
+            found = self._snapshot_token_result(pre)
+            if found is not None:
+                return found
+            pre_url = str(pre.get("url") or "")
+            pre_host = (urlparse(pre_url).hostname or "").lower()
+            pre_ready = str(pre.get("ready") or "")
+            # Already on authorized audio page: read it, never reload/navigate away.
+            if self._is_audio_page_url(pre_url) and pre_ready == "complete":
+                self._navigated_audio_once = True
+                return {
+                    "status": 200,
+                    "url": pre_url,
+                    "text": self._snapshot_search_text(pre),
+                    "contentType": "",
+                }
+            # Same-origin POST only inside login.vk.ru/com; no cross-domain fetch.
+            if pre_host in ("login.vk.ru", "login.vk.com"):
+                self._navigated_token_once = True
+                same = self._fetch_web_token_same_origin(ws, timeout=timeout)
+                if same is not None:
+                    if _extract_token_from_text(str(same.get("text") or "")):
+                        self._auth_completed = True
+                        return same
+                    same_origin_result = same
+
+        nav_timeout = max(2.0, min(4.0, float(timeout) * 0.3))
+        last: dict[str, Any] | None = (
+            same_origin_result if same_origin_result is not None else (
+                pre if isinstance(pre, dict) else None
+            )
+        )
+        if not self._navigated_token_once:
+            nav = self._navigate_for_token(ws, DEVTOOLS_WEB_TOKEN_URL, timeout=nav_timeout)
+            if nav is not None:
+                last = nav
+                if _extract_token_from_text(str(nav.get("text") or "")):
+                    self._auth_completed = True
+                    return {
+                        "status": 200,
+                        "url": str(nav.get("url") or DEVTOOLS_WEB_TOKEN_URL),
+                        "text": str(nav.get("text") or ""),
+                        "contentType": str(nav.get("contentType") or ""),
+                    }
+        if not self._navigated_audio_once:
+            nav_audio = self._navigate_for_token(ws, AUDIO_PAGE_URLS[0], timeout=nav_timeout)
+            if nav_audio is not None:
+                last = nav_audio
+                if _extract_token_from_text(str(nav_audio.get("text") or "")):
+                    self._auth_completed = True
+                    return {
+                        "status": 200,
+                        "url": str(nav_audio.get("url") or AUDIO_PAGE_URLS[0]),
+                        "text": str(nav_audio.get("text") or ""),
+                        "contentType": str(nav_audio.get("contentType") or ""),
+                    }
+        else:
+            # Page is already open: only re-read snapshot (no Page.navigate).
+            try:
+                cur = self._read_page_snapshot(ws, timeout=1.5)
+            except Exception:
+                cur = None
+            if isinstance(cur, dict):
+                found = self._snapshot_token_result(cur)
+                if found is not None:
+                    return found
+                last = {
+                    "status": 200 if str(cur.get("ready") or "") == "complete" else 0,
+                    "url": str(cur.get("url") or ""),
+                    "text": self._snapshot_search_text(cur),
+                    "contentType": "",
+                }
+        return last
 
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            ws = self.ws
-            self.ws = None
-            proc = self.proc
-            self.proc = None
-            profile = self.profile_dir
-            self.profile_dir = None
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-        if proc is not None:
-            try:
-                if proc.poll() is None and sys.platform == "win32":
-                    try:
-                        subprocess.run(
-                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=5,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                    except Exception:
-                        pass
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except Exception:
-                        proc.kill()
+        with self._close_guard:
+            with self._lock:
+                self._closed = True
+                ws = self.ws
+                self.ws = None
+                proc = self.proc
+                self.proc = None
+            # Prefer a graceful CDP Browser.close so Chrome/Edge flushes cookies and
+            # the long-lived VK session to auth_profile before we fall back to kill.
+            if proc is not None and proc.poll() is None and ws is not None:
+                try:
+                    ws.call("Browser.close", timeout=2.0)
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+            if proc is not None:
+                try:
+                    if proc.poll() is None and sys.platform == "win32":
+                        try:
+                            subprocess.run(
+                                ["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5,
+                                creationflags=subprocess.CREATE_NO_WINDOW,
+                            )
+                        except Exception:
+                            pass
+                    if proc.poll() is None:
+                        proc.terminate()
                         try:
                             proc.wait(timeout=3.0)
                         except Exception:
-                            pass
-            except Exception:
-                pass
-        if profile is not None:
-            for _ in range(10):
-                try:
-                    if not profile.exists():
-                        break
-                    shutil.rmtree(profile)
-                    break
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except Exception:
+                                pass
                 except Exception:
-                    time.sleep(0.25)
-            else:
-                shutil.rmtree(profile, ignore_errors=True)
+                    pass
+            with _ACTIVE_AUTH_SESSIONS_LOCK:
+                _ACTIVE_AUTH_SESSIONS.discard(self)
+            self._release_profile_lock()
+        # Never delete self.profile_dir here: it is the persistent VK session profile.
+        # AuthManager.logout() / --cleanup-userdata call clear_auth_profile() explicitly.
+
+
+# Backward-compatible public name for existing callers/imports.
+TemporaryChromiumSession = AuthProfileChromiumSession
+_AUTH_PROFILE_SESSION_CLASS = AuthProfileChromiumSession
 
 
 class FallbackControl:
-    """Thread-safe cancel handle for the temporary Chrome/Edge fallback."""
+    """Thread-safe cancel handle for the profile Chrome/Edge login window."""
 
     def __init__(self) -> None:
         self.cancel_event = threading.Event()
         self._lock = threading.Lock()
-        self._session: TemporaryChromiumSession | None = None
+        self._session: AuthProfileChromiumSession | None = None
 
     @property
     def cancelled(self) -> bool:
         return self.cancel_event.is_set()
 
-    def attach(self, session: TemporaryChromiumSession) -> None:
+    def attach(self, session: AuthProfileChromiumSession) -> None:
         with self._lock:
             self._session = session
         if self.cancel_event.is_set():
@@ -1576,9 +1990,162 @@ class FallbackControl:
         with self._lock:
             session = self._session
         if session is not None:
-            # Closing the browser/removing the temp profile may take a moment;
-            # never block the GUI thread on the Cancel button.
-            threading.Thread(target=session.close, name="vk-fallback-close", daemon=True).start()
+            # Closing the browser may take a moment; never block the GUI thread
+            # on the Cancel button. The persistent auth_profile is NOT removed.
+            threading.Thread(target=session.close, name="vk-login-close", daemon=True).start()
+
+
+def _terminate_windows_profile_processes(profile_path: Path) -> None:
+    """Best-effort termination of leftover Chrome/Edge processes using this profile."""
+    if sys.platform != "win32":
+        return
+    try:
+        env = os.environ.copy()
+        env["VKM_AUTH_PROFILE_PATH"] = str(profile_path)
+        script = (
+            "$target = $env:VKM_AUTH_PROFILE_PATH; "
+            "if (-not $target) { exit 0 }; "
+            "$procs = Get-CimInstance Win32_Process -Filter "
+            "\"Name='chrome.exe' OR Name='msedge.exe' OR Name='chromium.exe'\" "
+            "-ErrorAction SilentlyContinue | "
+            "Where-Object { $_.CommandLine -and "
+            "$_.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+            "Select-Object -ExpandProperty ProcessId; "
+            "if ($procs) { $procs | ConvertTo-Json -Compress }"
+        )
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=env,
+        )
+        raw = str(result.stdout or "").strip()
+        if not raw:
+            return
+        parsed = json.loads(raw)
+        pids = parsed if isinstance(parsed, list) else [parsed]
+        for raw_pid in pids:
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0:
+                subprocess.run(
+                    ["taskkill.exe", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+    except Exception:
+        pass
+
+
+def close_auth_profile_browsers(profile_dir: str | Path | None = None, *, kill_external: bool = False) -> None:
+    """Terminate running browser process(es) for auth_profile without touching its files."""
+    target: Path | None = None
+    if profile_dir is not None:
+        try:
+            target = Path(profile_dir).expanduser().resolve()
+        except Exception:
+            target = Path(profile_dir).expanduser()
+    with _ACTIVE_AUTH_SESSIONS_LOCK:
+        sessions = list(_ACTIVE_AUTH_SESSIONS)
+    for session in sessions:
+        try:
+            session_profile = Path(getattr(session, "profile_dir", "")).expanduser().resolve()
+        except Exception:
+            session_profile = None
+        if target is not None and session_profile is not None and session_profile != target:
+            continue
+        try:
+            session.close()
+        except Exception:
+            pass
+    if kill_external and target is not None:
+        _terminate_windows_profile_processes(target)
+
+
+def clear_auth_profile(profile_dir: str | Path | None = None) -> bool:
+    """Close the profile browser and fully remove <user_data_dir>\\auth_profile."""
+    target = (
+        Path(profile_dir).expanduser().resolve()
+        if profile_dir is not None
+        else auth_profile_dir()
+    )
+    close_auth_profile_browsers(profile_dir if profile_dir is not None else None, kill_external=False)
+    if not target.exists():
+        return True
+    for attempt in range(20):
+        try:
+            shutil.rmtree(target)
+        except Exception:
+            if attempt in (4, 9, 14):
+                _terminate_windows_profile_processes(target)
+            time.sleep(0.15)
+        else:
+            break
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    return not target.exists()
+
+
+def refresh_web_token_via_auth_profile(
+    profile_dir: str | Path | None = None,
+    *,
+    browser: str | None = None,
+    timeout: float = 15.0,
+    launch_timeout: float = 20.0,
+) -> WebTokenResult:
+    """Headless CDP refresh using the persistent auth_profile (profile is kept)."""
+    endpoint = DEVTOOLS_WEB_TOKEN_URL
+    path = Path(profile_dir).expanduser().resolve() if profile_dir is not None else auth_profile_dir()
+    profile_existed = path.is_dir()
+    log.info(
+        "Тихое продление VK: auth_profile=%s existing=%s headless=True",
+        path,
+        profile_existed,
+    )
+    if not profile_existed:
+        return WebTokenResult(code="no_profile", endpoint=endpoint, error_info="no_profile")
+    found = find_installed_chromium_browser(browser)
+    if found is None:
+        return WebTokenResult(code="unavailable", endpoint=endpoint, error_info="browser_unavailable")
+    bname, exe = found
+    session_cls = AuthProfileChromiumSession
+    try:
+        original_cls = globals().get("_AUTH_PROFILE_SESSION_CLASS")
+        alias_cls = globals().get("TemporaryChromiumSession")
+        if session_cls is original_cls and alias_cls is not None and alias_cls is not original_cls:
+            session_cls = alias_cls
+    except Exception:
+        pass
+    session = session_cls(
+        bname,
+        exe,
+        start_url="https://vk.ru",
+        launch_timeout=launch_timeout,
+        profile_dir=path,
+        headless=True,
+        profile_lock_timeout=0.0,
+    )
+    try:
+        session.start()
+        # request_web_token_via_devtools runs fetch(web_token) inside the tab and
+        # falls back to Page.navigate to DEVTOOLS_WEB_TOKEN_URL through CDP.
+        return request_web_token_via_devtools(session, timeout=timeout)
+    except DevToolsError as e:
+        code = "profile_busy" if "busy" in str(e).lower() else "browser_error"
+        return WebTokenResult(code=code, endpoint=endpoint, error_info=type(e).__name__)
+    except Exception as e:
+        return WebTokenResult(code="browser_error", endpoint=endpoint, error_info=type(e).__name__)
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
 
 
 def make_session_from_devtools_cookies(
@@ -1611,6 +2178,38 @@ def make_session_from_devtools_cookies(
         browser,
         converted,
         require_domain=require_domain,
+        user_agent=user_agent,
+    )
+
+
+def make_session_from_stored_cookies(
+    browser: str,
+    cookies: Iterable[Any] | None,
+    *,
+    user_agent: str | None = None,
+) -> VkWebSessionCookies | None:
+    """Rebuild a cookie session from AuthSession.web_cookies for httpx refresh."""
+    raw: list[dict[str, Any]] = []
+    for item in cookies or ():
+        if isinstance(item, dict):
+            name = str(item.get("name") or "")
+            value = str(item.get("value") or "")
+            domain = str(item.get("domain") or "")
+            path = str(item.get("path") or "/") or "/"
+        else:
+            name = str(getattr(item, "name", "") or "")
+            value = str(getattr(item, "value", "") or "")
+            domain = str(getattr(item, "domain", "") or "")
+            path = str(getattr(item, "path", "") or "/") or "/"
+        if not name or not value:
+            continue
+        raw.append({"name": name, "value": value, "domain": domain, "path": path})
+    if not raw:
+        return None
+    return make_session_from_devtools_cookies(
+        browser or "chrome",
+        raw,
+        require_domain=None,
         user_agent=user_agent,
     )
 

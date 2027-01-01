@@ -6,6 +6,16 @@ from typing import Literal
 
 
 @dataclass(slots=True, frozen=True)
+class WebCookie:
+    """One stored VK browser cookie for silent web-token refresh (value is never logged)."""
+
+    name: str
+    value: str = field(repr=False, compare=False)
+    domain: str = ""
+    path: str = "/"
+
+
+@dataclass(slots=True, frozen=True)
 class AuthSession:
     user_id: int
     access_token: str = field(repr=False, compare=False)
@@ -15,12 +25,23 @@ class AuthSession:
     web_session: bool = False
     user_agent: str | None = None
     api_domain: str | None = None
+    # Browser cookies saved in keyring for fast httpx refresh and persistent profile.
+    web_cookies: tuple[WebCookie, ...] = field(default_factory=tuple, repr=False, compare=False)
+    browser: str | None = None
+
+    @property
+    def cookies(self) -> tuple[WebCookie, ...]:
+        """Alias for stored VK browser cookies (never logged)."""
+        return self.web_cookies
 
     @property
     def is_expired(self) -> bool:
         if self.expires_at is None:
             return False
-        return datetime.now(timezone.utc) >= self.expires_at
+        expires_at = self.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) >= expires_at
 
 
 @dataclass(slots=True, frozen=True)

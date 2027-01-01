@@ -1,9 +1,9 @@
 ; Inno Setup 6 script for Sквиртл (VKMusicDesktop)
-; Build with: ISCC.exe /DMyAppVersion="0.0.1 Beta" installer\setup.iss
+; Build with: ISCC.exe /DMyAppVersion="1.0.1" installer\setup.iss
 ; (build_release.ps1 passes the version from app\version.py automatically.)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.1 Beta"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #define MyAppName "Sквиртл"
