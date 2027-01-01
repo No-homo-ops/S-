@@ -42,7 +42,7 @@ import httpx
 
 from app.http_pool import ca_bundle_path
 
-from .models import positive_user_id
+from .models import is_user_access_token
 
 log = logging.getLogger(__name__)
 
@@ -235,6 +235,8 @@ class WebTokenResult:
 
     @property
     def message(self) -> str:
+        if self.code == "anonymous_token":
+            return "VK вернул гостевой токен. Завершите вход на vk.ru и повторите попытку."
         if self.code == "remixsid_invalid":
             return "Сессия VK в браузере устарела или недействительна. Войдите на vk.ru заново или вставьте токен вручную."
         if self.code == "redirect":
@@ -734,6 +736,8 @@ def _looks_like_token(value: Any) -> bool:
         return False
     if any(ch.isspace() for ch in token):
         return False
+    if token.lower().startswith("anon"):
+        return False
     if token.lower() in ("unauthorized", "error", "undefined", "null", "false", "true"):
         return False
     return True
@@ -788,16 +792,6 @@ def _extract_token_from_text(text: str) -> str | None:
             if _looks_like_token(candidate):
                 return candidate.strip()
     return None
-
-
-def _extract_user_id_from_text(text: str) -> int | None:
-    match = re.search(r'["\']?(?:user_id|userId)["\']?\s*[:=]\s*["\']?(\d+)', str(text or ""))
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except (TypeError, ValueError):
-        return None
 
 
 def _clean_json_control_prefix(text: Any) -> str:
@@ -855,9 +849,11 @@ def _web_token_safe_diag(
 
 
 def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int | None, str]:
-    """Parse VK web_token JSON -> (access_token, user_id, expires_in, error_info).
+    """Parse VK web_token JSON -> (access_token, None, expires_in, error_info).
 
-    Supports anti-XSSI prefixes and both nested data.access_token and flat access_token.
+    user_id is intentionally NOT extracted from web_token/HTML: the current user is
+    resolved only by VK API users.get/account.getProfileInfo with this access_token.
+    Supports anti-XSSI prefixes and nested data.* / flat JSON token fields.
     """
     cleaned = _clean_json_control_prefix(resp_text)
     try:
@@ -890,8 +886,8 @@ def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int |
     add_candidate(payload)
 
     token = None
-    uid: int | None = None
     exp: int | None = None
+    anonymous_seen = False
     for candidate in candidates:
         if token is None:
             raw_token = (
@@ -899,20 +895,13 @@ def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int |
                 or candidate.get("accessToken")
                 or candidate.get("token")
             )
-            if _looks_like_token(raw_token):
-                token = str(raw_token).strip()
-        if uid is None:
-            raw_uid = (
-                candidate.get("user_id")
-                if candidate.get("user_id") not in (None, "")
-                else candidate.get("uid")
-            )
-            if raw_uid in (None, ""):
-                raw_uid = candidate.get("id")
-            try:
-                uid = int(raw_uid) if raw_uid not in (None, "") else None
-            except (TypeError, ValueError):
-                uid = None
+            if isinstance(raw_token, str) and raw_token.strip():
+                candidate_token = raw_token.strip()
+                if is_user_access_token(candidate_token) and _looks_like_token(candidate_token):
+                    token = candidate_token
+                else:
+                    # anon*/non-user token: login is not complete yet.
+                    anonymous_seen = True
         if exp is None:
             raw_exp = (
                 candidate.get("expires_in")
@@ -926,8 +915,6 @@ def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int |
 
     if token is None:
         token = _find_token_in_obj(payload)
-    if uid is None:
-        uid = _extract_user_id_from_text(cleaned)
 
     def first_error(obj: dict[str, Any]) -> str:
         for key in ("error_info", "error_description", "error_msg", "error", "message", "type"):
@@ -946,13 +933,17 @@ def _parse_web_token_json(resp_text: str) -> tuple[str | None, int | None, int |
             err = first_error(candidate)
             if err:
                 break
-    return (str(token).strip() if _looks_like_token(token) else None), uid, exp, err
+    if token is None and anonymous_seen:
+        err = "anonymous_token"
+    return (str(token).strip() if _looks_like_token(token) else None), None, exp, err
 
 
 def _classify_web_token_failure(body: str, err: str) -> str:
     err_low = (err or "").lower()
     if err in ("parse_error",):
         return "parse_error"
+    if "anonymous" in err_low or "guest" in err_low:
+        return "anonymous_token"
     if any(k in err_low for k in ("unauth", "invalid", "session", "expired", "cookie", "login", "remixsid", "auth")):
         return "remixsid_invalid"
     if not _clean_json_control_prefix(body).startswith("{"):
@@ -1080,11 +1071,9 @@ def request_web_token(
                 continue
             page_text = str(getattr(resp, "text", "") or "")
             token = _extract_token_from_text(page_text)
-            if token:
-                uid = _extract_user_id_from_text(page_text)
+            if token and is_user_access_token(token):
                 return WebTokenResult(
                     token=token,
-                    user_id=uid,
                     http_status=status,
                     code="ok",
                     endpoint=url,
@@ -1125,12 +1114,12 @@ def request_web_token_via_devtools(
     token, uid, exp, err = _parse_web_token_json(body)
     if not token:
         token = _extract_token_from_text(body)
-        if token and uid is None:
-            uid = _extract_user_id_from_text(body)
+    if token and not is_user_access_token(token):
+        token = None
+        err = "anonymous_token"
     if token:
         return WebTokenResult(
             token=token,
-            user_id=uid,
             expires_in=exp,
             http_status=status,
             code="ok",
@@ -2217,122 +2206,6 @@ def make_session_from_stored_cookies(
         require_domain=None,
         user_agent=user_agent,
     )
-
-
-def _page_json_string(text: str, key: str) -> str:
-    match = re.search(r'"' + re.escape(key) + r'"\s*:\s*("(?:\\.|[^"\\])*")', str(text or ""))
-    if not match:
-        return ""
-    try:
-        value = json.loads(match.group(1))
-    except Exception:
-        return ""
-    return str(value or "").strip()
-
-
-def _extract_profile_from_page(page_text: str) -> dict[str, Any] | None:
-    """Extract basic VK profile fields from an authorized vk.ru HTML/JS page."""
-    raw = str(page_text or "")
-    if not raw:
-        return None
-
-    def first_positive_id(*keys: str) -> int | None:
-        for key in keys:
-            match = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?(\d+)', raw)
-            if match:
-                uid = positive_user_id(match.group(1))
-                if uid is not None:
-                    return uid
-        return None
-
-    uid = first_positive_id("user_id", "uid", "viewer_id")
-    first_name = _page_json_string(raw, "first_name")
-    last_name = _page_json_string(raw, "last_name")
-    screen_name = (
-        _page_json_string(raw, "screen_name")
-        or _page_json_string(raw, "domain")
-    )
-    if uid is None and (first_name or last_name or screen_name):
-        idx = raw.find('"first_name"')
-        if idx < 0:
-            idx = raw.find('"screen_name"')
-        if idx >= 0:
-            nearby = raw[max(0, idx - 1500): idx + 3000]
-            for key in ("user_id", "uid", "id"):
-                match = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?(\d+)', nearby)
-                if match:
-                    uid = positive_user_id(match.group(1))
-                    if uid is not None:
-                        break
-    if uid is None:
-        return None
-    photo = ""
-    for key in ("photo_200", "photo_100", "photo_200_orig", "photo_max_orig"):
-        photo = _page_json_string(raw, key)
-        if photo:
-            break
-    if not photo:
-        match = re.search(r'https:(?:\\?/){2}[^"\'\s\\]+userphoto[^"\'\s\\]+', raw)
-        if match:
-            photo = match.group(0).replace("\\/", "/")
-    return {
-        "id": uid,
-        "first_name": first_name,
-        "last_name": last_name,
-        "screen_name": screen_name,
-        "photo_200": photo or None,
-    }
-
-
-def fetch_profile_from_web_pages(
-    cookie_session: VkWebSessionCookies | None,
-    *,
-    timeout: float = 8.0,
-    client_factory: Callable[..., httpx.Client] | None = None,
-) -> dict[str, Any] | None:
-    """Cookie-session fallback: read basic profile fields from vk.ru/audio and vk.ru/feed."""
-    if cookie_session is None or not getattr(cookie_session, "has_auth", False):
-        return None
-    jar = build_httpx_cookies(cookie_session.cookies)
-    headers = {
-        "User-Agent": cookie_session.user_agent or CHROME_UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
-    }
-    factory = client_factory or httpx.Client
-    try:
-        client = factory(
-            cookies=jar,
-            headers=headers,
-            timeout=httpx.Timeout(timeout),
-            follow_redirects=True,
-            verify=ca_bundle_path(),
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
-        )
-    except Exception:
-        return None
-    best: dict[str, Any] | None = None
-    with client:
-        for url in ("https://vk.ru/audio", "https://vk.ru/feed"):
-            try:
-                resp = client.get(url, follow_redirects=True)
-            except Exception:
-                continue
-            if int(getattr(resp, "status_code", 0) or 0) != 200:
-                continue
-            payload = _extract_profile_from_page(str(getattr(resp, "text", "") or ""))
-            if not payload:
-                continue
-            if (
-                payload.get("first_name")
-                or payload.get("last_name")
-                or payload.get("screen_name")
-                or payload.get("photo_200")
-            ):
-                return payload
-            if best is None:
-                best = payload
-    return best
 
 
 def domain_auth_from_cookies(cookies: Iterable[Any]) -> dict[str, dict[str, bool]]:

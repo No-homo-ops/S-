@@ -1,3 +1,3 @@
 """Single source of truth for the application version (app, build script, installer)."""
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"

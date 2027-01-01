@@ -19,7 +19,14 @@ from .errors import (
     VkNetworkError,
     VkTwoFactorRequired,
 )
-from .models import AuthSession, UserProfile, WebCookie, positive_user_id
+from .models import (
+    AuthSession,
+    UserProfile,
+    WebCookie,
+    is_guest_access_token,
+    is_user_access_token,
+    positive_user_id,
+)
 from .transport import TransportConfig, VkTransport
 
 log = logging.getLogger(__name__)
@@ -130,6 +137,8 @@ class KeyringTokenStore:
     def save(self, session: AuthSession, account: str = "default") -> None:
         import keyring
 
+        if is_guest_access_token(session.access_token, session.user_id):
+            raise ValueError("refusing to store anonymous/guest VK token")
         stored_cookies: list[dict[str, str]] = []
         for cookie in (getattr(session, "web_cookies", ()) or ()):
             if isinstance(cookie, dict):
@@ -210,7 +219,30 @@ class KeyringTokenStore:
             return None
         try:
             data = json.loads(raw)
+            token_value = str(data.get("access_token") or "")
+            stored_uid = data.get("user_id")
+            if is_guest_access_token(token_value, stored_uid):
+                log.info("Сохранённая VK-сессия анонимная/гостевая — очищена")
+                self.delete(account=account)
+                return None
             expires_at = datetime.fromisoformat(data["expires_at"]) if data.get("expires_at") else None
+            uid = positive_user_id(stored_uid)
+            if (
+                uid is None
+                and stored_uid not in (None, "")
+                and "cookie_chunks" in data
+            ):
+                # Migrate stale placeholder/zero user_id (e.g. 100) out of keyring.
+                data["user_id"] = None
+                try:
+                    keyring.set_password(
+                        self.SERVICE_NAME,
+                        account,
+                        json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                    )
+                    log.info("Keyring: некорректный user_id заменён на null")
+                except Exception:
+                    pass
             raw_cookies = data.get("web_cookies") or []
             try:
                 chunk_count = int(data.get("cookie_chunks") or 0)
@@ -257,7 +289,7 @@ class KeyringTokenStore:
                         )
                     )
             return AuthSession(
-                user_id=positive_user_id(data.get("user_id")),
+                user_id=uid,
                 access_token=str(data["access_token"]),
                 expires_at=expires_at,
                 scopes=tuple(data.get("scopes") or ()),
@@ -352,6 +384,12 @@ class AuthManager:
 
         if not token_value:
             raise VkAuthError(code=5, message="Не удалось извлечь access_token", method="users.get")
+        if is_guest_access_token(token_value, None):
+            raise VkAuthError(
+                code=5,
+                message="VK вернул гостевой токен. Завершите вход на vk.ru и повторите вход.",
+                method="users.get",
+            )
 
         profile = self._fetch_profile(token_value)
         self._check_audio_access(token_value, profile.user_id)
@@ -419,45 +457,17 @@ class AuthManager:
         )
 
     def _resolve_web_user_id(self, token: str, cookie_session: Any = None) -> int | None:
-        """Read positive user_id via users.get (no user_ids) and cookie-page fallback."""
-        from .transport import profile_from_payload
-
+        """Read current user_id ONLY from the API profile (users.get / account.getProfileInfo)."""
+        del cookie_session  # HTML/cookie page heuristics are intentionally not used for user_id.
         try:
             profile = self._fetch_profile(str(token))
             uid = positive_user_id(profile.user_id)
             if uid is not None:
-                log.info("Вход через сайт: user_id дочитан через users.get (user_id=%s)", uid)
+                log.info("Вход через сайт: user_id получен из профиля API (user_id=%s)", uid)
                 return uid
         except Exception as e:
             log.info(
-                "Вход через сайт: users.get не вернул user_id (%s)",
-                type(e).__name__,
-            )
-
-        # Cookie-page fallback: read basic profile fields from vk.ru/audio or vk.ru/feed.
-        try:
-            from . import web_session as web_session_mod
-
-            cs = cookie_session
-            if cs is not None and not hasattr(cs, "has_auth"):
-                cs = None
-            if cs is not None and getattr(cs, "has_auth", False):
-                page_payload = web_session_mod.fetch_profile_from_web_pages(
-                    cs,
-                    timeout=min(8.0, float(self.transport_config.timeout_read_sec or 8.0)),
-                )
-                if page_payload:
-                    profile = profile_from_payload(page_payload)
-                    uid = positive_user_id(profile.user_id)
-                    if uid is not None:
-                        log.info(
-                            "Вход через сайт: user_id дочитан со страницы vk.ru (user_id=%s)",
-                            uid,
-                        )
-                        return uid
-        except Exception as e:
-            log.info(
-                "Вход через сайт: cookie-страница не вернула user_id (%s)",
+                "Вход через сайт: профиль API не вернул user_id (%s)",
                 type(e).__name__,
             )
         return None
@@ -483,15 +493,15 @@ class AuthManager:
                 cookie_session, timeout=self.transport_config.timeout_read_sec
             )
         token = str(getattr(token_result, "token", "") or "").strip()
-        if not token:
+        if not token or not is_user_access_token(token):
             raise web_session_mod.VkWebSessionError(
-                str(getattr(token_result, "message", "") or "Не удалось получить веб-токен VK."),
-                code=str(getattr(token_result, "code", "") or ""),
+                "VK вернул гостевой токен. Завершите вход на vk.ru и повторите попытку.",
+                code="anonymous_token",
                 http_status=getattr(token_result, "http_status", None),
             )
-        uid = positive_user_id(user_id) or positive_user_id(getattr(token_result, "user_id", None))
+        uid = positive_user_id(user_id)
         if uid is None:
-            log.info("Вход через сайт: user_id не пришёл с web_token — дочитываем через users.get")
+            log.info("Вход через сайт: user_id не пришёл из API — запрашиваем профиль владельца токена")
             uid = self._resolve_web_user_id(token, cookie_session)
         log.info("Вход через сайт: сохранение сессии в keyring (user_id=%s)", uid or "—")
         session = self._build_web_session(cookie_session, token_result, user_id=uid)
@@ -518,10 +528,10 @@ class AuthManager:
                 cookie_session, timeout=self.transport_config.timeout_read_sec
             )
         token = getattr(token_result, "token", None)
-        if not token:
+        if not token or not is_user_access_token(token):
             raise web_session_mod.VkWebSessionError(
-                str(getattr(token_result, "message", "") or "Не удалось получить веб-токен VK."),
-                code=str(getattr(token_result, "code", "") or ""),
+                "VK вернул гостевой токен. Завершите вход на vk.ru и повторите попытку.",
+                code="anonymous_token",
                 http_status=getattr(token_result, "http_status", None),
             )
         profile = self._fetch_profile(str(token))
@@ -592,13 +602,10 @@ class AuthManager:
 
     def _session_with_refreshed_token(self, session: AuthSession, token_result: Any) -> AuthSession | None:
         token = str(getattr(token_result, "token", "") or "").strip()
-        if not token:
+        if not token or not is_user_access_token(token):
             return None
-        try:
-            result_uid = int(getattr(token_result, "user_id", 0) or 0)
-        except (TypeError, ValueError):
-            result_uid = 0
-        uid = result_uid or int(getattr(session, "user_id", 0) or 0)
+        # user_id is never taken from web_token; keep the API-confirmed session id.
+        uid = positive_user_id(getattr(session, "user_id", None))
         return AuthSession(
             user_id=uid,
             access_token=token,
@@ -814,6 +821,13 @@ class AuthManager:
     ) -> AuthSession | None:
         session = self.store.load(account=account)
         if session is None:
+            return None
+        if is_guest_access_token(session.access_token, session.user_id):
+            log.info("Восстановленная VK-сессия анонимная/гостевая — удалена из хранилища")
+            try:
+                self.store.delete(account=account)
+            except Exception:
+                pass
             return None
         if refresh and self.needs_refresh(session):
             updated = self._refresh_with_startup_retries(session, account=account)

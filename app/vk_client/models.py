@@ -5,8 +5,33 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 
+MAX_VK_USER_ID = 10_000_000_000
+_VK_USER_TOKEN_PREFIX = "vk1" + ".a."
+
+
+def is_user_access_token(token: Any) -> bool:
+    """True only for a real VK user access token; never anon/guest."""
+    raw = str(token or "").strip()
+    return bool(raw.startswith(_VK_USER_TOKEN_PREFIX) and not raw.lower().startswith("anon"))
+
+
+def is_guest_access_token(token: Any, user_id: Any = None) -> bool:
+    """True for anon* tokens and non-user tokens paired with a 16-digit guest id."""
+    raw = str(token or "").strip()
+    if raw.lower().startswith("anon"):
+        return True
+    if not is_user_access_token(raw):
+        try:
+            uid = int(str(user_id or "0").strip())
+        except (TypeError, ValueError):
+            uid = 0
+        if uid >= MAX_VK_USER_ID:
+            return True
+    return False
+
+
 def positive_user_id(value: Any) -> int | None:
-    """Return a positive integer user_id or None; never 0/negative/bool."""
+    """Return a real positive VK user_id (0 < id < 10_000_000_000) or None."""
     if value is None or isinstance(value, bool):
         return None
     raw = str(value).strip()
@@ -22,7 +47,7 @@ def positive_user_id(value: Any) -> int | None:
         if not as_float.is_integer():
             return None
         number = int(as_float)
-    return number if number > 0 else None
+    return number if 0 < number < MAX_VK_USER_ID else None
 
 
 @dataclass(slots=True, frozen=True)
@@ -79,6 +104,9 @@ class UserProfile:
         full_name = f"{self.first_name} {self.last_name}".strip()
         if full_name:
             return full_name
+        screen_name = str(self.screen_name or self.domain or "").strip()
+        if screen_name:
+            return screen_name
         uid = positive_user_id(self.user_id)
         return f"id{uid}" if uid is not None else "VK"
 

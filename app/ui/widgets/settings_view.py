@@ -106,6 +106,28 @@ def sanitize_sensitive(text: Any, *secrets: str) -> str:
     return s
 
 
+def is_stale_profile_record(uid: Any, rec: Any) -> bool:
+    """True for legacy/placeholder/deleted profile cache entries (never a source of user_id)."""
+    if isinstance(rec, dict):
+        uid_value = positive_user_id(rec.get("user_id") or uid)
+        first = str(rec.get("first_name") or "").strip()
+        last = str(rec.get("last_name") or "").strip()
+        screen = str(rec.get("screen_name") or rec.get("domain") or "").strip()
+        photo = str(rec.get("photo_url") or "").strip()
+    else:
+        uid_value = positive_user_id(uid)
+        first = last = screen = photo = ""
+    if uid_value is None:
+        return True
+    if first.upper() == "DELETED" or last.upper() == "DELETED":
+        return True
+    if screen.lower() == f"id{uid_value}":
+        return True
+    if not (first or last or screen or photo):
+        return True
+    return False
+
+
 def profile_error_detail(exc: BaseException) -> str:
     """Short safe profile error reason for log/tooltip: VK code+msg or exception type."""
     code = int(getattr(exc, "code", 0) or 0)
@@ -1473,17 +1495,21 @@ class SettingsView(QWidget):
                     existing = state_repo.get_app_setting("vk_profile_cache", None)
                 except Exception:
                     existing = None
-                profiles: dict[str, Any] = {}
-                if isinstance(existing, dict) and isinstance(existing.get("profiles"), dict):
-                    profiles = dict(existing["profiles"])
+                old_profiles = (
+                    dict(existing["profiles"])
+                    if isinstance(existing, dict) and isinstance(existing.get("profiles"), dict)
+                    else {}
+                )
                 if (
                     isinstance(existing, dict)
-                    and profiles.get(str(uid)) == record
+                    and set(old_profiles.keys()) == {str(uid)}
+                    and old_profiles.get(str(uid)) == record
                     and all(existing.get(k) == v for k, v in record.items())
                 ):
                     return  # unchanged -> avoid needless SQLite writes on tab switches
-                profiles.pop("0", None)
-                profiles[str(uid)] = record
+                # Single active VK account: keep only the current real profile record,
+                # dropping legacy/wrong cached ids (100/270291/etc.).
+                profiles: dict[str, Any] = {str(uid): record}
                 payload = dict(record)
                 payload["profiles"] = profiles
                 state_repo.set_app_setting("vk_profile_cache", payload)
@@ -1510,7 +1536,7 @@ class SettingsView(QWidget):
         if not isinstance(rec, dict):
             return None
         rec_uid = positive_user_id(rec.get("user_id")) or uid
-        if rec_uid <= 0:
+        if rec_uid <= 0 or is_stale_profile_record(rec_uid, rec):
             return None
         screen = str(rec.get("screen_name") or rec.get("domain") or "").strip() or None
         return UserProfile(
@@ -1618,7 +1644,44 @@ class SettingsView(QWidget):
                 pass
         return None
 
+    def _sanitize_profile_cache(self) -> None:
+        """Remove legacy placeholder ids (0/100) from the local SQLite profile cache."""
+        try:
+            state_repo = getattr(self.host, "state_repo", None)
+            if state_repo is None:
+                return
+            raw = state_repo.get_app_setting("vk_profile_cache", None)
+            if not isinstance(raw, dict):
+                return
+            changed = False
+            top_uid = raw.get("user_id")
+            top_present = top_uid not in (None, "")
+            top_stale = top_present and is_stale_profile_record(top_uid, raw)
+            if top_stale:
+                changed = True
+            profiles = raw.get("profiles")
+            clean_profiles: dict[str, Any] = {}
+            if isinstance(profiles, dict):
+                for key, rec in profiles.items():
+                    if is_stale_profile_record(key, rec):
+                        changed = True
+                        continue
+                    clean_profiles[str(key)] = rec
+            if not changed:
+                return
+            payload: dict[str, Any] = {"profiles": clean_profiles}
+            if clean_profiles and (not top_present or top_stale):
+                last_rec = next(reversed(clean_profiles.values()))
+                if isinstance(last_rec, dict):
+                    payload = dict(last_rec)
+                    payload["profiles"] = clean_profiles
+            state_repo.set_app_setting("vk_profile_cache", payload)
+            log.info("VK profile cache: удалены устаревшие/placeholder записи профиля")
+        except Exception:
+            log.debug("Не удалось очистить устаревший кэш профиля VK", exc_info=True)
+
     def refresh_account_state(self, *, force_profile: bool = False) -> None:
+        self._sanitize_profile_cache()
         client = getattr(self.host, "vk_client", None)
         if self._logout_confirm_active:
             uid = self._current_account_uid()

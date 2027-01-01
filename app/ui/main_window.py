@@ -92,7 +92,13 @@ from app.ui.widgets.track_list import TrackListWidget
 from app.vk_client.auth import AuthManager, browser_friendly_error
 from app.vk_client.client import VKClient
 from app.vk_client.errors import VkAuthError, VkCaptchaRequired, VkClientError, VkNetworkError, VkTwoFactorRequired
-from app.vk_client.models import AuthSession, CaptchaSolution, Track, positive_user_id
+from app.vk_client.models import (
+    AuthSession,
+    CaptchaSolution,
+    Track,
+    is_user_access_token,
+    positive_user_id,
+)
 from app.vk_client.web_session import (
     FallbackControl,
     TemporaryChromiumSession,
@@ -2340,6 +2346,9 @@ class MainWindow(QMainWindow):
                                         )
                                         if getattr(http_res, "token", None):
                                             token_res = http_res
+                                        elif http_res.code == "anonymous_token":
+                                            # Guest token: keep polling cookies/API, do not close the window.
+                                            token_res = http_res
                                         else:
                                             # If httpx got HTML/parse_error/redirect (often on vk.com),
                                             # immediately retry inside the authorized DevTools tab and
@@ -2368,7 +2377,10 @@ class MainWindow(QMainWindow):
                                             elif http_res.code != "network_error" or not cdp_res.http_status:
                                                 token_res = http_res
                                     last_token_diag = token_res.summary_line()
-                                    if getattr(token_res, "token", None):
+                                    token_value = str(getattr(token_res, "token", "") or "")
+                                    if token_value and not is_user_access_token(token_value):
+                                        token_value = ""
+                                    if token_value:
                                         try:
                                             setattr(session_obj, "_auth_completed", True)
                                         except Exception:
@@ -2416,25 +2428,40 @@ class MainWindow(QMainWindow):
                                             }
                                             break
                                     else:
-                                        emit({
-                                            "stage": "browser_event",
-                                            "diag": f"{cookie_diag} · {last_token_diag}",
-                                        })
-                                        if exchange_attempts >= 3:
-                                            log.warning(
-                                                "Вход через сайт: токен не получен после %s попыток (код=%s)",
-                                                exchange_attempts,
-                                                token_res.code or "unknown",
+                                        guest_result = bool(
+                                            token_res.code == "anonymous_token"
+                                            or (
+                                                getattr(token_res, "token", None)
+                                                and not is_user_access_token(str(token_res.token))
                                             )
-                                            final_result = {
-                                                "stage": "browser_login",
-                                                "status": "token_failed",
-                                                "diag": (
-                                                    f"{cookie_diag} · {last_token_diag} · "
-                                                    "не удалось получить токен после 3 попыток"
-                                                ),
-                                            }
-                                            break
+                                        )
+                                        if guest_result:
+                                            # Not logged in yet: reset exchange limit and wait for real cookies.
+                                            exchange_attempts = 0
+                                            emit({
+                                                "stage": "browser_event",
+                                                "diag": f"{cookie_diag} · ожидаем вход на vk.ru…",
+                                            })
+                                        else:
+                                            emit({
+                                                "stage": "browser_event",
+                                                "diag": f"{cookie_diag} · {last_token_diag}",
+                                            })
+                                            if exchange_attempts >= 3:
+                                                log.warning(
+                                                    "Вход через сайт: токен не получен после %s попыток (код=%s)",
+                                                    exchange_attempts,
+                                                    token_res.code or "unknown",
+                                                )
+                                                final_result = {
+                                                    "stage": "browser_login",
+                                                    "status": "token_failed",
+                                                    "diag": (
+                                                        f"{cookie_diag} · {last_token_diag} · "
+                                                        "не удалось получить токен после 3 попыток"
+                                                    ),
+                                                }
+                                                break
                             else:
                                 window_open = getattr(session_obj, "is_window_open", None)
                                 if callable(window_open) and not window_open():

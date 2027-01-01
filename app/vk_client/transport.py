@@ -207,14 +207,13 @@ def fetch_profile_payload(
     captcha_key: str | None = None,
     preferred_domain: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch current VK profile: users.get -> account.getProfileInfo, api.vk.ru -> api.vk.com.
+    """Resolve current token owner using ONLY two direct VK API calls.
 
-    `users.get` is called WITHOUT user_ids when user_id is unknown/<=0 (VK returns
-    the token owner), and with user_ids=str(id) only for a positive id. Supports
-    v=5.199 with fallback to v=5.131 on version errors. Error code 5 raises
-    VkAuthError immediately (expired/revoked token, no fallback loop).
+    Call 1: users.get with fields/v=5.199 and STRICTLY WITHOUT user_ids.
+    Call 2: account.getProfileInfo (only if Call 1 returned no response[0]).
+    `user_id` is accepted for backward compatibility but intentionally ignored.
     """
-    uid = positive_user_id(user_id)
+    del user_id  # Never trust/send a stored or heuristically found user_id.
     domains = list(PROFILE_API_DOMAINS)
     pref = str(preferred_domain or "").strip().lower()
     if "vk.ru" in pref:
@@ -243,8 +242,6 @@ def fetch_profile_payload(
         if captcha_key:
             params["captcha_key"] = str(captcha_key)
         url = domain + method
-        # Only the primary endpoint gets transport-level retry so offline/failing
-        # network cannot multiply timeouts across all fallbacks.
         retries = PROFILE_RETRY_COUNT if not attempted else 0
         attempted = True
         try:
@@ -281,32 +278,10 @@ def fetch_profile_payload(
             last_error = VkApiError(code=code, message=message, method=method)
             return None, ("api", code, message)
         response = payload.get("response") if isinstance(payload, dict) else None
-        if isinstance(response, list):
-            response = response[0] if response else None
         return response, None
 
-    def valid_profile_response(method: str, response: Any) -> bool:
-        if not isinstance(response, dict):
-            return False
-        if method == "users.get":
-            return bool(
-                positive_user_id(response.get("id") or response.get("user_id"))
-                or response.get("first_name")
-                or response.get("last_name")
-                or response.get("screen_name")
-            )
-        return bool(
-            response.get("first_name")
-            or response.get("last_name")
-            or response.get("screen_name")
-            or positive_user_id(response.get("id") or response.get("user_id"))
-            or response.get("photo_200")
-        )
-
-    # 1) users.get: no user_ids when unknown -> owner profile; user_ids=str(id) when known.
+    # Call 1: users.get WITHOUT user_ids -> VK returns the token owner.
     users_extra: dict[str, Any] = {"fields": PROFILE_FIELDS}
-    if uid is not None:
-        users_extra["user_ids"] = str(uid)
     for domain in domains:
         for version in PROFILE_API_VERSIONS:
             response, err = request_endpoint("users.get", domain, version, users_extra)
@@ -315,12 +290,21 @@ def fetch_profile_payload(
                 if kind == "api" and _is_version_error(code, message) and version != PROFILE_API_VERSIONS[-1]:
                     continue
                 break
-            if valid_profile_response("users.get", response):
-                return response
-            # Empty/malformed users.get -> next domain / account.getProfileInfo fallback.
+            item = None
+            if isinstance(response, list) and response:
+                item = response[0]
+            elif isinstance(response, dict):
+                item = response
+            if isinstance(item, dict):
+                safe_summary = {
+                    key: item.get(key)
+                    for key in ("id", "first_name", "last_name", "screen_name", "deactivated")
+                }
+                log.info("VK users.get (no user_ids) response[0]: %s", safe_summary)
+                return item
             break
 
-    # 2) account.getProfileInfo fallback (also works without user_ids).
+    # Call 2 only if Call 1 did not return response[0].
     for domain in domains:
         for version in PROFILE_API_VERSIONS:
             response, err = request_endpoint("account.getProfileInfo", domain, version, {})
@@ -329,8 +313,18 @@ def fetch_profile_payload(
                 if kind == "api" and _is_version_error(code, message) and version != PROFILE_API_VERSIONS[-1]:
                     continue
                 break
-            if valid_profile_response("account.getProfileInfo", response):
-                return response
+            item = None
+            if isinstance(response, dict):
+                item = response
+            elif isinstance(response, list) and response and isinstance(response[0], dict):
+                item = response[0]
+            if isinstance(item, dict) and item:
+                safe_summary = {
+                    key: item.get(key)
+                    for key in ("id", "first_name", "last_name", "screen_name", "deactivated")
+                }
+                log.info("VK account.getProfileInfo response: %s", safe_summary)
+                return item
             break
 
     if network_error is not None and not isinstance(last_error, VkApiError):
@@ -345,10 +339,10 @@ def redact_auth_secrets_text(text: Any) -> str:
 
 
 def profile_from_payload(payload: Mapping[str, Any] | None, *, fallback_user_id: int | None = None) -> UserProfile:
+    """Map API profile dict -> UserProfile; user_id comes ONLY from profile["id"]."""
+    del fallback_user_id  # Never substitute a stored/old user_id.
     data = payload if isinstance(payload, Mapping) else {}
-    uid = positive_user_id(data.get("id") or data.get("user_id"))
-    if uid is None:
-        uid = positive_user_id(fallback_user_id)
+    uid = positive_user_id(data.get("id"))
     screen = str(data.get("screen_name") or data.get("domain") or "").strip() or None
     photo = (
         data.get("photo_200")

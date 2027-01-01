@@ -192,47 +192,6 @@ class VKClient:
             raise VkPermissionError(code=code, message=message, method=method, request_params=req)
         raise VkApiError(code=code, message=message, method=method, request_params=req)
 
-    def _profile_from_cookie_pages(self) -> UserProfile | None:
-        """Fallback profile from vk.ru/audio or vk.ru/feed using saved cookie session."""
-        session = self._session
-        cookies = tuple(getattr(session, "web_cookies", ()) or ())
-        if not cookies:
-            return None
-        try:
-            from . import web_session as web_session_mod
-
-            cookie_session = web_session_mod.make_session_from_stored_cookies(
-                str(getattr(session, "browser", "") or "chrome"),
-                cookies,
-                user_agent=getattr(session, "user_agent", None),
-            )
-            if cookie_session is None or not cookie_session.has_auth:
-                return None
-            timeout_sec = 8.0
-            try:
-                cfg_timeout = getattr(self._transport_config, "timeout_read_sec", None)
-                if cfg_timeout:
-                    timeout_sec = min(8.0, max(3.0, float(cfg_timeout)))
-            except Exception:
-                timeout_sec = 8.0
-            payload = web_session_mod.fetch_profile_from_web_pages(
-                cookie_session, timeout=timeout_sec
-            )
-            if not payload:
-                return None
-            profile = profile_from_payload(payload)
-            if positive_user_id(profile.user_id) is None:
-                return None
-            log.info(
-                "VK profile: получен cookie-page fallback (user_id=%s, name=%s)",
-                profile.user_id,
-                bool(profile.first_name or profile.last_name),
-            )
-            return profile
-        except Exception as e:
-            log.info("VK profile: cookie-page fallback не удался (%s)", type(e).__name__)
-            return None
-
     def _accept_profile(self, profile: UserProfile) -> UserProfile:
         uid = positive_user_id(profile.user_id)
         if uid is None:
@@ -262,17 +221,15 @@ class VKClient:
         refreshed = False
         while True:
             session = self._session
-            uid = positive_user_id(session.user_id)
             try:
                 payload = fetch_profile_payload(
                     self._transport,
                     session.access_token,
-                    user_id=uid,
                     captcha_sid=(captcha.sid if captcha is not None else None),
                     captcha_key=(captcha.key if captcha is not None else None),
                     preferred_domain=getattr(session, "api_domain", None),
                 )
-                profile = profile_from_payload(payload, fallback_user_id=uid)
+                profile = profile_from_payload(payload)
                 if positive_user_id(profile.user_id) is None:
                     raise VkClientError("empty_response")
                 return self._accept_profile(profile)
@@ -289,12 +246,6 @@ class VKClient:
                         self._on_session_invalid(exc)
                     except Exception:
                         pass
-                raise
-            except Exception:
-                # Network/API/empty-response failure: try authorized cookie pages.
-                cookie_profile = self._profile_from_cookie_pages()
-                if cookie_profile is not None:
-                    return self._accept_profile(cookie_profile)
                 raise
 
     def get_profile(self, *, captcha: CaptchaSolution | None = None) -> UserProfile:
